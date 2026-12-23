@@ -1,0 +1,18 @@
+[package]
+name = "he_decon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cell-type deconvolution of bulk gene counts with a single-cell reference: the reference and bulk tables, gene matching and clean-up, marker signature, non-negative least squares"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_stats = { workspace = true }
+he_math = { workspace = true }
+he_bin = { workspace = true }
+he_zip = { workspace = true }
+he_h5 = { workspace = true }
+anyhow = { workspace = true }
+he_par = { workspace = true }

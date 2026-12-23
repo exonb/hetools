@@ -1,0 +1,15 @@
+[package]
+name = "he_fdr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FDR reference curves by label permutation: balanced splits, the curves of a method's tested units (nominal cut-off -> estimated false discovery proportion), their tables, and a scheduler that runs a program's test handler over the permutations with a cache of the tested units"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+he_par = { workspace = true }
+he_hvb = { workspace = true }
+he_math = { workspace = true }

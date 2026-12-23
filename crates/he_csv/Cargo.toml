@@ -1,0 +1,12 @@
+[package]
+name = "he_csv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CSV / TSV tables: RFC 4180 reading and writing (quotes, \"\" escapes, CR / LF / CRLF, UTF-8 BOM), flexible or fixed width, unquoted mode"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+csv = "1"

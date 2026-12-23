@@ -1,0 +1,18 @@
+[package]
+name = "he_deg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Differential expression of a gene count matrix: the sample plan of a design, the pre-filter, the 3' bias fix, the NB GLM Wald test per contrast and the tests of a multi-group design model (he_nbglm), and their tables"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_nbglm = { workspace = true }
+he_stats = { workspace = true }
+he_hash = { workspace = true }
+anyhow = { workspace = true }
+he_par = { workspace = true }
+he_fdr = { workspace = true }
+he_rec = { workspace = true }

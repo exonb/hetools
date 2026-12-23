@@ -1,0 +1,12 @@
+[package]
+name = "he_geom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Loci of the family: Region (chromosome, strand, span), Shape (the competing paths of a locus), keys and interval sets"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_rec = { workspace = true }

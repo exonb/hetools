@@ -1,0 +1,11 @@
+[package]
+name = "he_hash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fast fixed hash maps and sets (Fx-style hasher, no random seed: the same order on every build and platform, wasm included)"
+
+[lints]
+workspace = true
+
+[dependencies]

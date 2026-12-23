@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.lints.rust]
+linker_messages = "allow"
+
+[workspace.dependencies]
+anyhow = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+# distributions and special functions only: without nalgebra / rand (wasm)
+statrs = { version = "0.18", default-features = false }
+he_hash = { path = "crates/he_hash" }
+he_par = { path = "crates/he_par" }
+he_csv = { path = "crates/he_csv" }
+he_yml = { path = "crates/he_yml" }
+he_math = { path = "crates/he_math" }
+he_stats = { path = "crates/he_stats" }
+he_qc = { path = "crates/he_qc" }
+he_motif = { path = "crates/he_motif" }
+he_nbglm = { path = "crates/he_nbglm" }
+he_template = { path = "crates/he_template" }
+he_deg = { path = "crates/he_deg" }
+he_decon = { path = "crates/he_decon" }
+he_h5 = { path = "crates/he_h5" }
+he_fdr = { path = "crates/he_fdr" }
+he_hvb = { path = "crates/he_hvb" }
+he_bin = { path = "crates/he_bin" }
+he_out = { path = "crates/he_out" }
+he_geom = { path = "crates/he_geom" }
+he_block = { path = "crates/he_block" }
+he_schema = { path = "crates/he_schema" }
+he_flow = { path = "crates/he_flow" }
+he_zip = { path = "crates/he_zip" }
+he_http = { path = "crates/he_http" }
+he_rec = { path = "crates/he_rec" }
+he_rec_derive = { path = "crates/he_rec_derive" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = 1
+panic = "abort"
+
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+debug = 0
+incremental = true

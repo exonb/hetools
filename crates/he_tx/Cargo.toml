@@ -1,0 +1,16 @@
+[package]
+name = "he_tx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Splicing from transcript quantifications (salmon, long-read counts): piece usage of a gene's transcripts tested between groups (two-group bbql), a low-sample reading with an empirical local FDR, and gene DEG (he_nbglm). Builds for wasm."
+
+[lints]
+workspace = true
+
+[dependencies]
+he_stats = { workspace = true }
+he_nbglm = { workspace = true }
+he_yml = { workspace = true }
+anyhow = { workspace = true }
+he_zip = { workspace = true }

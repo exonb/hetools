@@ -1,0 +1,13 @@
+[package]
+name = "he_template"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Key tables of a shared project file: every program lists its keys (default, doc, adv) once; the template is written from them and each program reads its own section, skipping the keys of the others"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+he_yml = { workspace = true }

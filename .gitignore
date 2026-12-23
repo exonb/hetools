@@ -1,0 +1,6 @@
+target/
+dist/
+*.log
+.codegraph/
+CLAUDE.md
+__pycache__/

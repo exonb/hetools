@@ -1,0 +1,9 @@
+[package]
+name = "cache_latency"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Program: latency of the processor caches and the memory, and the clock the processor really runs at"
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "he_zip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Compression for every project: gzip / zlib / raw deflate in memory, gzip files and streams (auto-detected on reading), BGZF; the backend and the parallel work stay inside"
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2 = { workspace = true }
+# the same zlib-rs as flate2's, with `std`: without it zlib-rs detects no CPU features and inflates and checksums without SIMD
+zlib-rs = { version = "0.6", features = ["std"] }
+he_par = { workspace = true }

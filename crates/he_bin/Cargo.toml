@@ -1,0 +1,15 @@
+[package]
+name = "he_bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "An append-only binary cache file of named sections (fingerprint, schema version, parts read in parallel), filled by explicit column codecs: fixed-width numeric columns and packed string columns, no generic serialisation, no compression"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+he_par = { workspace = true }
+he_hash = { workspace = true }
+he_out = { workspace = true }

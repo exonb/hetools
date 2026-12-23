@@ -1,0 +1,12 @@
+[package]
+name = "he_out"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ownership of the files of a shared result folder: every program keeps a ledger of what it wrote (per step, with the fingerprint of the step's inputs) and clears only that"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }

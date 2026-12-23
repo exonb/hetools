@@ -1,0 +1,14 @@
+[package]
+name = "he_rec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "One type, one row: table rows (CSV / TSV), cells and binary records by #[derive(Rec)], no serde; the cell formats (Num, Fix, Sci, Nums, List, Na, B01, PyBool, Ints)"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_rec_derive = { workspace = true }
+he_csv = { workspace = true }
+he_zip = { workspace = true }

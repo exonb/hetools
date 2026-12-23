@@ -1,0 +1,12 @@
+[package]
+name = "he_hvb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HVB3 bundles: one file of typed columnar tables (raw little-endian, 8-aligned, viewed in place from a memory map), bins, texts, sections and report blocks, binary manifest at the tail; he_rec columns and records in and out (cell formats kept with the columns, arrays of records mapped in place)"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_rec = { workspace = true }

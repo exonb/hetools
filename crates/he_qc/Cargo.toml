@@ -1,0 +1,11 @@
+[package]
+name = "he_qc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Quality checks of a run: findings (stage, scope, value, limit, level, note), the thresholds that judge them, a process-wide collector any stage reports to, and the pure checks (design confounding, sample measures that follow the tested factor)"
+
+[lints]
+workspace = true
+
+[dependencies]

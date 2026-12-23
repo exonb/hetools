@@ -1,0 +1,12 @@
+[package]
+name = "he_yml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The YAML of project files: block maps and lists, inline [..] / {..}, | and |- text, quoted and plain scalars, comments (no anchors, tags, folded text or multiple documents); typed reading and writing by #[derive(Yml)] with key-path errors"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_rec_derive = { workspace = true }

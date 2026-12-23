@@ -1,0 +1,12 @@
+[package]
+name = "he_motif"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RNA binding motifs: MEME position weight matrices, sequence scanning by relative score, per-region enrichment against a pooled background (Poisson)"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }

@@ -1,0 +1,13 @@
+[package]
+name = "he_flow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A run as a graph of steps on the he_par pool: each step runs once its inputs are made, in its lane and after its share of a budget is free; a product is let go with its last reader"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+he_par = { workspace = true }

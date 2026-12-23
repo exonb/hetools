@@ -1,0 +1,11 @@
+[package]
+name = "he_par"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "One fixed thread pool with lane-ordered task queues: data-parallel map / fold / join, serial executors for ordered stages, memory budgets (std only; no threads on wasm, everything runs inline)"
+
+[lints]
+workspace = true
+
+[dependencies]

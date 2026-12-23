@@ -1,0 +1,16 @@
+[package]
+name = "he_nbglm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Negative-binomial GLM differential expression for count matrices (the method of Love, Huber & Anders 2014, independently implemented)"
+
+[lints]
+workspace = true
+
+
+[dependencies]
+anyhow = { workspace = true }
+he_par = { workspace = true }
+he_math = { workspace = true }
+libm = "0.2"
