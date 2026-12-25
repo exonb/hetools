@@ -4,50 +4,120 @@
 //! Notation: y = counts of the m samples, mu = their means, alpha = dispersion (variance mu + alpha mu²), X = m×p design matrix
 //! (column-major), coefficients on the natural-log scale inside this module.
 
-use crate::util::{lgamma, logdet_spd, xtwx};
+use crate::util::{lgamma, logdet_mut, par_map, xtwx_into};
 
-/// Cox–Reid adjusted log likelihood at log dispersion `a` with fixed means, plus an optional normal prior on `a`
-/// (mean, variance). Terms constant in `a` are left out.
-pub fn disp_objective(a: f64, y: &[f64], mu: &[f64], x: &[f64], p: usize, prior: Option<(f64, f64)>) -> f64 {
-    let alpha = a.exp();
-    let r = 1.0 / alpha;
-    let lg_r = lgamma(r);
-    let m = y.len();
-    let mut ll = 0.0;
-    let mut w = vec![0.0; m];
-    for j in 0..m {
-        let am = alpha * mu[j];
-        let l1 = am.ln_1p();
-        ll += -r * l1;
-        if y[j] > 0.0 {
-            ll += lgamma(y[j] + r) - lg_r + y[j] * (am.ln() - l1);
-        }
-        w[j] = mu[j] / (1.0 + am);
-    }
-    let cr = -0.5 * logdet_spd(&xtwx(x, &w, m, p), p);
-    let pr = match prior {
-        Some((m0, v)) => -(a - m0).powi(2) / (2.0 * v),
-        None => 0.0,
-    };
-    ll + cr + pr
+/// Points of the dispersion grid.
+pub const GRID: usize = 40;
+
+/// One point of the grid: a = ln alpha, r = 1 / alpha.
+#[derive(Clone, Copy)]
+pub struct Point {
+    pub a: f64,
+    pub alpha: f64,
+    pub r: f64,
+    pub lg_r: f64,
 }
 
-/// Maximum of `f` on [lo, hi]: the best point of an even grid, refined by Brent's method (parabolic steps, golden-section ones where
-/// a parabola does not fit) between its neighbours, to the same width as a golden-section search (1e-7) in a fraction of the
-/// evaluations: the objectives are smooth near their optimum.
-pub fn argmax_1d(f: impl Fn(f64) -> f64, lo: f64, hi: f64) -> f64 {
-    const GRID: usize = 40;
+impl Point {
+    pub fn at(a: f64) -> Self {
+        let alpha = a.exp();
+        let r = 1.0 / alpha;
+        Point { a, alpha, r, lg_r: lgamma(r) }
+    }
+    /// Σ lnΓ(y + r) - lnΓ(r) over the samples with reads: the part of the likelihood that depends on the counts only
+    pub fn counts_part(&self, y: &[f64]) -> f64 {
+        y.iter().filter(|&&v| v > 0.0).map(|v| lgamma(v + self.r) - self.lg_r).sum()
+    }
+}
+
+/// The even grid of ln dispersions every search starts from: the same for all rows of a fit.
+pub struct Grid {
+    pub lo: f64,
+    pub hi: f64,
+    pub step: f64,
+    pub pts: [Point; GRID],
+}
+
+impl Grid {
+    pub fn new(lo: f64, hi: f64) -> Self {
+        let step = (hi - lo) / (GRID - 1) as f64;
+        Grid { lo, hi, step, pts: std::array::from_fn(|k| Point::at(lo + step * k as f64)) }
+    }
+    /// The grid of a fit of `m` samples.
+    pub fn of(m: usize) -> Self {
+        Grid::new(crate::MIN_DISP.ln(), (m as f64).max(10.0).ln())
+    }
+    pub fn counts_part(&self, y: &[f64]) -> [f64; GRID] {
+        std::array::from_fn(|k| self.pts[k].counts_part(y))
+    }
+    /// The first best point of the values `v`.
+    pub fn best(&self, v: impl Iterator<Item = f64>) -> (f64, f64) {
+        self.pts.iter().zip(v).fold((self.lo, f64::NEG_INFINITY), |b, (t, v)| if v > b.1 { (t.a, v) } else { b })
+    }
+}
+
+/// The counts' part of the likelihood of every row over the grid. It does not depend on the design, so one table serves every design
+/// fitted on the same counts (permuted labels).
+pub struct CountGrid {
+    pub grid: Grid,
+    pub n: usize,
+    pub m: usize,
+    pub rows: Vec<[f64; GRID]>,
+}
+
+impl CountGrid {
+    /// `counts`: n rows x m samples, column-major.
+    pub fn new(counts: &[f64], n: usize, m: usize, threads: usize) -> Self {
+        let grid = Grid::of(m);
+        let rows = par_map(threads, n, |i| {
+            let y: Vec<f64> = (0..m).map(|j| counts[i + n * j]).collect();
+            grid.counts_part(&y)
+        });
+        CountGrid { grid, n, m, rows }
+    }
+}
+
+/// Cox–Reid adjusted log likelihood of one row's dispersion with fixed means (constants left out). The terms free of the dispersion
+/// are summed once, the scratch space is kept between evaluations.
+pub struct Profile<'a> {
+    y: &'a [f64],
+    mu: &'a [f64],
+    x: &'a [f64],
+    p: usize,
+    sum_y: f64,
+    sum_y_ln_mu: f64,
+    w: Vec<f64>,
+    a: Vec<f64>,
+}
+
+impl<'a> Profile<'a> {
+    pub fn new(y: &'a [f64], mu: &'a [f64], x: &'a [f64], p: usize) -> Self {
+        let sum_y_ln_mu = y.iter().zip(mu).filter(|(&y, _)| y > 0.0).map(|(y, u)| y * u.ln()).sum();
+        Profile { y, mu, x, p, sum_y: y.iter().sum(), sum_y_ln_mu, w: vec![0.0; y.len()], a: vec![0.0; p * p] }
+    }
+    /// All but the counts' part (`Point::counts_part`).
+    pub fn rest(&mut self, t: &Point) -> f64 {
+        let mut s = 0.0;
+        for ((w, &y), &u) in self.w.iter_mut().zip(self.y).zip(self.mu) {
+            let am = t.alpha * u;
+            s += (t.r + y) * am.ln_1p();
+            *w = u / (1.0 + am);
+        }
+        xtwx_into(self.x, &self.w, self.w.len(), self.p, &mut self.a);
+        t.a * self.sum_y + self.sum_y_ln_mu - s - 0.5 * logdet_mut(&mut self.a, self.p)
+    }
+    pub fn at(&mut self, a: f64) -> f64 {
+        let t = Point::at(a);
+        t.counts_part(self.y) + self.rest(&t)
+    }
+}
+
+/// Maximum of `f` from the best point (x, f(x)) of an even grid of width `step` on [lo, hi]: Brent's method (parabolic steps,
+/// golden-section ones where a parabola does not fit) between the point's neighbours, to the same width as a golden-section search
+/// (1e-7) in a fraction of the evaluations: the objectives are smooth near their optimum.
+pub fn refine(mut f: impl FnMut(f64) -> f64, best: (f64, f64), step: f64, lo: f64, hi: f64) -> f64 {
     const CG: f64 = 0.381_966_011_250_105_1;
     const TOL: f64 = 2.5e-8;
-    let step = (hi - lo) / (GRID - 1) as f64;
-    let mut best = (lo, f64::NEG_INFINITY);
-    for k in 0..GRID {
-        let x = lo + step * k as f64;
-        let v = f(x);
-        if v > best.1 {
-            best = (x, v);
-        }
-    }
     let (mut a, mut b) = ((best.0 - step).max(lo), (best.0 + step).min(hi));
     // minimise -f from the grid's best point
     let (mut x, mut w, mut v) = (best.0, best.0, best.0);
@@ -278,8 +348,9 @@ mod tests {
         let (x, p) = two_groups();
         let y = [5.0, 30.0, 12.0, 60.0, 20.0, 45.0];
         let mu = [47.0 / 3.0, 47.0 / 3.0, 47.0 / 3.0, 125.0 / 3.0, 125.0 / 3.0, 125.0 / 3.0];
-        let f = |a: f64| disp_objective(a, &y, &mu, &x, p, None);
-        let a = argmax_1d(f, (1e-8f64).ln(), 10f64.ln());
+        let f = |a: f64| Profile::new(&y, &mu, &x, p).at(a);
+        let g = Grid::of(6);
+        let a = refine(f, g.best(g.pts.iter().map(|t| f(t.a))), g.step, g.lo, g.hi);
         let h = 1e-4;
         assert!(f(a) >= f(a + h) && f(a) >= f(a - h));
         assert!(a.exp() > 0.05 && a.exp() < 2.0, "{}", a.exp());

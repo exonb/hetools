@@ -14,6 +14,7 @@ mod cooks;
 pub mod design;
 mod disp;
 mod nb;
+pub use nb::CountGrid;
 mod norm;
 mod results;
 mod util;
@@ -142,7 +143,7 @@ pub fn fit(d: &Data, threads: usize) -> Result<Fit> {
     let x = design(&d.group, levels);
     let p = levels;
     let df = m - p;
-    let max_disp = (m as f64).max(10.0);
+    let grid = nb::Grid::of(m);
     let row = |v: &[f64], i: usize| -> Vec<f64> { (0..m).map(|j| v[i + n * j]).collect() };
     let nz: Vec<bool> = (0..n).map(|i| (0..m).any(|j| d.counts[i + n * j] > 0.0)).collect();
     let base_mean: Vec<f64> = (0..n).map(|i| (0..m).map(|j| d.counts[i + n * j] / nf[i + n * j]).sum::<f64>() / m as f64).collect();
@@ -150,8 +151,12 @@ pub fn fit(d: &Data, threads: usize) -> Result<Fit> {
 
     // gene-wise dispersions with the means at the group means
     let mus: Vec<Vec<f64>> = (0..n).map(|i| disp::group_mu(&row(&d.counts, i), &row(&nf, i), &d.group, levels)).collect();
-    let gene_est: Vec<f64> =
-        util::par_map(threads, n, |i| if nz[i] { disp::estimate(&row(&d.counts, i), &mus[i], &x, p, max_disp, None) } else { f64::NAN });
+    let (gene_est, shape): (Vec<f64>, Vec<disp::Shape>) = util::par_map(threads, n, |i| {
+        let y = row(&d.counts, i);
+        if nz[i] { disp::estimate(&grid, &grid.counts_part(&y), &y, &mus[i], &x, p) } else { (f64::NAN, [0.0; nb::GRID]) }
+    })
+    .into_iter()
+    .unzip();
 
     // trend
     // genes that show extra-Poisson variation around their group means by the method of moments; for the others the dispersion
@@ -192,7 +197,7 @@ pub fn fit(d: &Data, threads: usize) -> Result<Fit> {
                 (q, disp_fit[i], f)
             })
             .collect();
-        let v = disp::simulated_log_var(&genes, &d.group, levels, &x, p, max_disp, threads);
+        let v = disp::simulated_log_var(&genes, &d.group, levels, &x, p, &grid, threads);
         notes.push(format!("{} residual degrees of freedom: expected sampling variance of log dispersions {:.4} by simulation", df, v));
         v
     };
@@ -201,7 +206,7 @@ pub fn fit(d: &Data, threads: usize) -> Result<Fit> {
     // shrunken dispersions; strong outliers above the trend keep their own estimate
     let map: Vec<f64> = util::par_map(threads, n, |i| {
         if nz[i] {
-            disp::estimate(&row(&d.counts, i), &mus[i], &x, p, max_disp, Some((disp_fit[i].ln(), prior_var)))
+            disp::shrink(&grid, &shape[i], &row(&d.counts, i), &mus[i], &x, p, (disp_fit[i].ln(), prior_var))
         } else {
             f64::NAN
         }

@@ -1,7 +1,7 @@
 //! Dispersion estimation (Love et al. 2014, "Methods: dispersion"): gene-wise estimates, a mean–dispersion trend, the width of the
 //! log-normal prior around the trend, and the shrunken (maximum a posteriori) estimates.
 
-use crate::nb::{argmax_1d, disp_objective};
+use crate::nb::{refine, Grid, Profile, GRID};
 use crate::util::{par_map, trigamma, Rng};
 use crate::{MIN_DISP, MIN_MU};
 
@@ -16,10 +16,27 @@ pub fn group_mu(y: &[f64], nf: &[f64], group: &[usize], levels: usize) -> Vec<f6
     (0..y.len()).map(|j| (nf[j] * s[group[j]] / k[group[j]]).max(MIN_MU)).collect()
 }
 
-/// Dispersion maximising the Cox–Reid adjusted likelihood (plus the prior when given), within [MIN_DISP, max_disp].
-pub fn estimate(y: &[f64], mu: &[f64], x: &[f64], p: usize, max_disp: f64, prior: Option<(f64, f64)>) -> f64 {
-    let a = argmax_1d(|a| disp_objective(a, y, mu, x, p, prior), MIN_DISP.ln(), max_disp.ln());
-    a.exp().clamp(MIN_DISP, max_disp)
+/// A row's log likelihood over the grid, less its maximum: all a second search on the same means (another prior) needs of the first.
+pub type Shape = [f32; GRID];
+
+/// Dispersion maximising the Cox–Reid adjusted likelihood within the grid's range, and the likelihood's shape over the grid. `cp`: the
+/// counts' part of the row (`Grid::counts_part`).
+pub fn estimate(g: &Grid, cp: &[f64; GRID], y: &[f64], mu: &[f64], x: &[f64], p: usize) -> (f64, Shape) {
+    let mut l = Profile::new(y, mu, x, p);
+    let v: [f64; GRID] = std::array::from_fn(|k| cp[k] + l.rest(&g.pts[k]));
+    let best = g.best(v.iter().copied());
+    let a = refine(|a| l.at(a), best, g.step, g.lo, g.hi);
+    (a.clamp(g.lo, g.hi).exp(), v.map(|v| (v - best.1) as f32))
+}
+
+/// `estimate` under a normal prior (mean, variance) on the log dispersion, from the shape of the row's likelihood.
+pub fn shrink(g: &Grid, shape: &Shape, y: &[f64], mu: &[f64], x: &[f64], p: usize, prior: (f64, f64)) -> f64 {
+    let pr = |a: f64| -(a - prior.0).powi(2) / (2.0 * prior.1);
+    let mut l = Profile::new(y, mu, x, p);
+    let mut f = |a: f64| l.at(a) + pr(a);
+    let x0 = g.best(g.pts.iter().zip(shape).map(|(t, &s)| s as f64 + pr(t.a))).0;
+    let f0 = f(x0);
+    refine(f, (x0, f0), g.step, g.lo, g.hi).clamp(g.lo, g.hi).exp()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -127,7 +144,7 @@ pub fn simulated_log_var(
     levels: usize,
     x: &[f64],
     p: usize,
-    max_disp: f64,
+    grid: &Grid,
     threads: usize,
 ) -> f64 {
     let res: Vec<f64> = par_map(threads, genes.len(), |k| {
@@ -138,7 +155,7 @@ pub fn simulated_log_var(
             return f64::NAN;
         }
         let mu = group_mu(&y, f, group, levels);
-        let e = estimate(&y, &mu, x, p, max_disp, None);
+        let e = estimate(grid, &grid.counts_part(&y), &y, &mu, x, p).0;
         if e < 100.0 * MIN_DISP {
             f64::NAN
         } else {

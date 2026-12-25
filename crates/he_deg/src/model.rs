@@ -154,10 +154,11 @@ fn model_nulls(spec: &ModelSpec, ts: &TestSpec, tp: &mfit::TestPlan, mc: &ModelC
         return Ok(None);
     }
     let (tested, _) = perm::test_strata(spec, ts);
+    let table = he_nbglm::CountGrid::new(&mc.counts, n, m, threads);
     let units = he_fdr::window(&perms, he_fdr::side(), |pm| -> Result<Vec<he_fdr::Unit>> {
         let tq = perm::permuted_plan(spec, ts, tp, &tested, pm)?;
         let d = DesignData { counts: mc.counts.clone(), n, m, x: col_major(&tq.full), p: tq.full.p, avg_len: mc.avg_len.clone(), norm_factors: None };
-        let t = test_of(ts, &tq, &design::fit_design(&d, threads)?, m);
+        let t = test_of(ts, &tq, &design::fit_design_on(&d, Some(&table), threads, None)?, m);
         let (pt, qt) = post::treat(&t.lfc, &t.se, &t.df2, &t.pvalue, &t.padj, cfg.treat);
         Ok(post::units(&pt, &qt, &t.lfc))
     })

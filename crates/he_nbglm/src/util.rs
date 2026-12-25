@@ -93,24 +93,44 @@ pub fn cholesky(a: &[f64], p: usize) -> Option<Vec<f64>> {
     Some(l)
 }
 
-pub fn logdet_spd(a: &[f64], p: usize) -> f64 {
-    match cholesky(a, p) {
-        Some(l) => (0..p).map(|i| 2.0 * l[i * p + i].ln()).sum(),
-        None => f64::NEG_INFINITY,
+/// ln det of a symmetric positive-definite matrix (its lower triangle, overwritten by the Cholesky factor), -inf if it is not.
+pub fn logdet_mut(a: &mut [f64], p: usize) -> f64 {
+    let mut ld = 0.0;
+    for i in 0..p {
+        for j in 0..=i {
+            let mut s = a[i * p + j];
+            for k in 0..j {
+                s -= a[i * p + k] * a[j * p + k];
+            }
+            if i == j {
+                if s <= 0.0 || !s.is_finite() {
+                    return f64::NEG_INFINITY;
+                }
+                a[i * p + i] = s.sqrt();
+                ld += s.ln();
+            } else {
+                a[i * p + j] = s / a[j * p + j];
+            }
+        }
     }
+    ld
 }
 
 /// Xᵀ diag(w) X for X stored m×p column-major.
 pub fn xtwx(x: &[f64], w: &[f64], m: usize, p: usize) -> Vec<f64> {
     let mut a = vec![0.0; p * p];
+    xtwx_into(x, w, m, p, &mut a);
+    a
+}
+
+pub fn xtwx_into(x: &[f64], w: &[f64], m: usize, p: usize, a: &mut [f64]) {
     for r in 0..p {
         for c in 0..=r {
-            let s: f64 = (0..m).map(|j| x[j + m * r] * w[j] * x[j + m * c]).sum();
+            let s: f64 = x[m * r..m * (r + 1)].iter().zip(w).zip(&x[m * c..m * (c + 1)]).map(|((r, w), c)| r * w * c).sum();
             a[r * p + c] = s;
             a[c * p + r] = s;
         }
     }
-    a
 }
 
 // ---- seeded random numbers (used by the simulations; results must not depend on the thread count) ----
@@ -245,7 +265,7 @@ mod tests {
     #[test]
     fn spd_algebra() {
         let a = [4.0, 2.0, 2.0, 3.0];
-        assert!((logdet_spd(&a, 2) - 8f64.ln()).abs() < 1e-12);
+        assert!((logdet_mut(&mut a.to_vec(), 2) - 8f64.ln()).abs() < 1e-12);
     }
 
     #[test]

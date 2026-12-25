@@ -14,6 +14,7 @@ use he_math::distribution::{ChiSquared, ContinuousCDF, FisherSnedecor};
 
 use crate::cooks;
 use crate::disp;
+use crate::nb::{self, CountGrid};
 use crate::norm;
 use crate::util::{self, bh, cholesky, p_two_sided};
 use crate::{MIN_DISP, MIN_MU, MIN_PRIOR_VAR, OUTLIER_SD};
@@ -241,7 +242,16 @@ pub fn fit_design(d: &DesignData, threads: usize) -> Result<DesignFit> {
 /// estimate / prior mean) less the sampling variance of the log estimate and the median given variance (floored at 0). A row's
 /// gene-wise estimate is kept instead of the MAP when it lies OUTLIER_SD of that total spread above its prior mean.
 pub fn fit_design_prior(d: &DesignData, threads: usize, prior: Option<&[[f64; 2]]>) -> Result<DesignFit> {
+    fit_design_on(d, None, threads, prior)
+}
+
+/// `fit_design_prior` with the counts' table made before (`CountGrid::new` on the same counts): designs fitted on the same counts
+/// (permuted labels) share one.
+pub fn fit_design_on(d: &DesignData, table: Option<&CountGrid>, threads: usize, prior: Option<&[[f64; 2]]>) -> Result<DesignFit> {
     let (n, m, p) = (d.n, d.m, d.p);
+    if table.is_some_and(|t| (t.n, t.m) != (n, m)) {
+        bail!("design fit: the table of the counts is not of {} × {}", n, m);
+    }
     if prior.is_some_and(|v| v.len() != n) {
         bail!("design fit: {} prior rows for {} genes", prior.map_or(0, |v| v.len()), n);
     }
@@ -264,11 +274,19 @@ pub fn fit_design_prior(d: &DesignData, threads: usize, prior: Option<&[[f64; 2]
         None => norm::factors(&d.counts, d.avg_len.as_deref(), n, m)?,
     };
     let df = m - p;
-    let max_disp = (m as f64).max(10.0);
     let row = |v: &[f64], i: usize| -> Vec<f64> { (0..m).map(|j| v[i + n * j]).collect() };
     let nz: Vec<bool> = (0..n).map(|i| (0..m).any(|j| d.counts[i + n * j] > 0.0)).collect();
     let base_mean: Vec<f64> = (0..n).map(|i| (0..m).map(|j| d.counts[i + n * j] / nf[i + n * j]).sum::<f64>() / m as f64).collect();
     let mut notes = Vec::new();
+    let own;
+    let table = match table {
+        Some(t) => t,
+        None => {
+            own = CountGrid::new(&d.counts, n, m, threads);
+            &own
+        }
+    };
+    let grid = &table.grid;
     // the means of the gene-wise dispersions: a design of groups (as many distinct rows as coefficients) -> the least-squares group
     // means; otherwise (numeric variables, blocks with a second factor) the GLM means, at a rough dispersion first, then once more at
     // the gene-wise estimate (multiplicative effects are not followed by a linear fit: its residuals would inflate the dispersions)
@@ -276,13 +294,17 @@ pub fn fit_design_prior(d: &DesignData, threads: usize, prior: Option<&[[f64; 2]
     let groups_only = ncell == p;
     let glm_mu = |i: usize, a: f64| -> Vec<f64> { irls(&row(&d.counts, i), &row(&nf, i), &d.x, m, p, a).2.iter().map(|u| u.max(MIN_MU)).collect() };
     let mus0: Vec<Vec<f64>> = util::par_map(threads, n, |i| if groups_only || !nz[i] { linear_mu(&row(&d.counts, i), &row(&nf, i), &d.x, m, p) } else { glm_mu(i, 0.1) });
-    let est0: Vec<f64> = util::par_map(threads, n, |i| if nz[i] { disp::estimate(&row(&d.counts, i), &mus0[i], &d.x, p, max_disp, None) } else { f64::NAN });
-    let (mus, gene_est) = if groups_only {
-        (mus0, est0)
+    let estimate = |mus: &[Vec<f64>]| -> (Vec<f64>, Vec<disp::Shape>) {
+        util::par_map(threads, n, |i| if nz[i] { disp::estimate(grid, &table.rows[i], &row(&d.counts, i), &mus[i], &d.x, p) } else { (f64::NAN, [0.0; nb::GRID]) }).into_iter().unzip()
+    };
+    let (est0, shape0) = estimate(&mus0);
+    let (mus, gene_est, shape) = if groups_only {
+        (mus0, est0, shape0)
     } else {
+        drop(shape0);
         let mus: Vec<Vec<f64>> = util::par_map(threads, n, |i| if nz[i] { glm_mu(i, est0[i]) } else { mus0[i].clone() });
-        let est: Vec<f64> = util::par_map(threads, n, |i| if nz[i] { disp::estimate(&row(&d.counts, i), &mus[i], &d.x, p, max_disp, None) } else { f64::NAN });
-        (mus, est)
+        let (est, shape) = estimate(&mus);
+        (mus, est, shape)
     };
     let over_poisson = |i: usize| -> bool {
         let (y, f) = (row(&d.counts, i), row(&nf, i));
@@ -332,7 +354,7 @@ pub fn fit_design_prior(d: &DesignData, threads: usize, prior: Option<&[[f64; 2]
     let map: Vec<f64> = util::par_map(threads, n, |i| {
         if nz[i] {
             let (mu, v, _) = row_prior(i);
-            disp::estimate(&row(&d.counts, i), &mus[i], &d.x, p, max_disp, Some((mu, v)))
+            disp::shrink(grid, &shape[i], &row(&d.counts, i), &mus[i], &d.x, p, (mu, v))
         } else {
             f64::NAN
         }
