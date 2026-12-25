@@ -93,9 +93,8 @@ pub fn cholesky(a: &[f64], p: usize) -> Option<Vec<f64>> {
     Some(l)
 }
 
-/// ln det of a symmetric positive-definite matrix (its lower triangle, overwritten by the Cholesky factor), -inf if it is not.
-pub fn logdet_mut(a: &mut [f64], p: usize) -> f64 {
-    let mut ld = 0.0;
+/// Cholesky factor in place of the lower triangle of a symmetric matrix; false if it is not positive definite.
+pub fn cholesky_mut(a: &mut [f64], p: usize) -> bool {
     for i in 0..p {
         for j in 0..=i {
             let mut s = a[i * p + j];
@@ -104,16 +103,35 @@ pub fn logdet_mut(a: &mut [f64], p: usize) -> f64 {
             }
             if i == j {
                 if s <= 0.0 || !s.is_finite() {
-                    return f64::NEG_INFINITY;
+                    return false;
                 }
                 a[i * p + i] = s.sqrt();
-                ld += s.ln();
             } else {
                 a[i * p + j] = s / a[j * p + j];
             }
         }
     }
-    ld
+    true
+}
+
+/// Solve L Lᵀ b = r in place of r, for the factor `l` of `cholesky_mut`.
+pub fn chol_solve_mut(l: &[f64], r: &mut [f64], p: usize) {
+    for i in 0..p {
+        let s: f64 = (0..i).map(|k| l[i * p + k] * r[k]).sum();
+        r[i] = (r[i] - s) / l[i * p + i];
+    }
+    for i in (0..p).rev() {
+        let s: f64 = (i + 1..p).map(|k| l[k * p + i] * r[k]).sum();
+        r[i] = (r[i] - s) / l[i * p + i];
+    }
+}
+
+/// ln det of a symmetric positive-definite matrix (its lower triangle, overwritten by the Cholesky factor), -inf if it is not.
+pub fn logdet_mut(a: &mut [f64], p: usize) -> f64 {
+    if !cholesky_mut(a, p) {
+        return f64::NEG_INFINITY;
+    }
+    (0..p).map(|i| 2.0 * a[i * p + i].ln()).sum()
 }
 
 /// Xᵀ diag(w) X for X stored m×p column-major.

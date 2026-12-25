@@ -157,39 +157,80 @@ fn deviance(y: &[f64], mu: &[f64], alpha: f64) -> f64 {
         .sum::<f64>()
 }
 
+/// Least mean the IRLS works with.
+const MU_FLOOR: f64 = 1e-10;
+
+/// eta = X b + lnf (at least ln MU_FLOOR) and mu = exp(eta).
+fn means(x: &[f64], b: &[f64], lnf: &[f64], eta: &mut [f64], mu: &mut [f64]) {
+    let m = lnf.len();
+    eta.copy_from_slice(lnf);
+    for (c, b) in x.chunks_exact(m).zip(b) {
+        eta.iter_mut().zip(c).for_each(|(e, x)| *e += x * b);
+    }
+    for (e, u) in eta.iter_mut().zip(mu) {
+        *e = e.max(MU_FLOOR.ln());
+        *u = e.exp();
+    }
+}
+
 /// One gene's IRLS fit at dispersion `alpha`. Returns (natural-log coefficients, covariance, means, hat diagonal, converged).
+/// The working space is allocated once per fit: a row has few samples, an allocation costs as much as a step's arithmetic.
 pub fn irls(y: &[f64], nf: &[f64], x: &[f64], m: usize, p: usize, alpha: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, bool) {
     let lnf: Vec<f64> = nf.iter().map(|f| f.ln()).collect();
-    // start: least squares of ln((y + 0.1) / nf)
-    let z0: Vec<f64> = (0..m).map(|j| ((y[j] + 0.1) / nf[j]).ln()).collect();
-    let one = vec![1.0; m];
-    let mut beta = solve_spd(&with_ridge(util::xtwx(x, &one, m, p), p, 1e-8), &xtw_vec(x, &one, &z0, m, p), p).unwrap_or_else(|| vec![0.0; p]);
-    let eta_of = |b: &[f64]| -> Vec<f64> { (0..m).map(|j| (0..p).map(|k| x[j + m * k] * b[k]).sum::<f64>() + lnf[j]).collect() };
-    let mut mu: Vec<f64> = eta_of(&beta).iter().map(|e| e.exp().max(1e-10)).collect();
-    let mut dev = deviance(y, &mu, alpha);
-    let mut conv = false;
+    // the ridge of every column: none on the intercept (a column of ones)
+    let ridge: Vec<f64> = x.chunks_exact(m).map(|c| if c.iter().all(|&v| v == 1.0) { 0.0 } else { RIDGE }).collect();
     // penalised deviance (the ridge is part of the objective, so the steps can be checked against it)
-    let pen = |b: &[f64]| -> f64 { (0..p).filter(|&k| !(0..m).all(|j| x[j + m * k] == 1.0)).map(|k| RIDGE * b[k] * b[k]).sum::<f64>() };
-    dev += pen(&beta);
+    let objective = |mu: &[f64], b: &[f64]| deviance(y, mu, alpha) + b.iter().zip(&ridge).map(|(b, r)| r * b * b).sum::<f64>();
+    let (mut a, mut w, mut z) = (vec![0.0; p * p], vec![1.0; m], vec![0.0; m]);
+    // the weighted normal equations' solution in `b`; false if they are singular
+    let solve = |a: &mut [f64], w: &[f64], z: &[f64], b: &mut [f64], ridge: &dyn Fn(usize) -> f64| -> bool {
+        util::xtwx_into(x, w, m, p, a);
+        for k in 0..p {
+            a[k * p + k] += ridge(k);
+            b[k] = x[m * k..m * (k + 1)].iter().zip(w).zip(z).map(|((x, w), z)| x * w * z).sum();
+        }
+        let ok = util::cholesky_mut(a, p);
+        if ok {
+            util::chol_solve_mut(a, b, p);
+        }
+        ok
+    };
+    // start: least squares of ln((y + 0.1) / nf)
+    for j in 0..m {
+        z[j] = ((y[j] + 0.1) / nf[j]).ln();
+    }
+    let mut beta = vec![0.0; p];
+    if !solve(&mut a, &w, &z, &mut beta, &|_| 1e-8) {
+        beta.fill(0.0);
+    }
+    let (mut eta, mut mu) = (vec![0.0; m], vec![0.0; m]);
+    let (mut nb, mut neta, mut nmu) = (beta.clone(), eta.clone(), mu.clone());
+    means(x, &beta, &lnf, &mut eta, &mut mu);
+    let mut dev = objective(&mu, &beta);
+    let mut conv = false;
     for _ in 0..100 {
-        let w: Vec<f64> = mu.iter().map(|u| u / (1.0 + alpha * u)).collect();
-        let z: Vec<f64> = (0..m).map(|j| (mu[j].ln() - lnf[j]) + (y[j] - mu[j]) / mu[j]).collect();
-        let a = ridge_cols(util::xtwx(x, &w, m, p), x, m, p, RIDGE);
-        let Some(nb) = solve_spd(&a, &xtw_vec(x, &w, &z, m, p), p) else { break };
-        let mut nb: Vec<f64> = nb.iter().map(|v| v.clamp(-MAX_BETA, MAX_BETA)).collect();
-        let mut nmu: Vec<f64> = eta_of(&nb).iter().map(|e| e.exp().max(1e-10)).collect();
-        let mut ndev = deviance(y, &nmu, alpha) + pen(&nb);
+        for j in 0..m {
+            w[j] = mu[j] / (1.0 + alpha * mu[j]);
+            z[j] = (eta[j] - lnf[j]) + (y[j] - mu[j]) / mu[j];
+        }
+        if !solve(&mut a, &w, &z, &mut nb, &|k| ridge[k] + 1e-10) {
+            break;
+        }
+        nb.iter_mut().for_each(|v| *v = v.clamp(-MAX_BETA, MAX_BETA));
+        means(x, &nb, &lnf, &mut neta, &mut nmu);
+        let mut ndev = objective(&nmu, &nb);
         // step halving while the objective rises
         let mut h = 0;
         while ndev > dev + 1e-10 * dev.abs() && h < 30 {
-            nb = beta.iter().zip(&nb).map(|(a, b)| 0.5 * (a + b)).collect();
-            nmu = eta_of(&nb).iter().map(|e| e.exp().max(1e-10)).collect();
-            ndev = deviance(y, &nmu, alpha) + pen(&nb);
+            nb.iter_mut().zip(&beta).for_each(|(n, b)| *n = 0.5 * (b + *n));
+            means(x, &nb, &lnf, &mut neta, &mut nmu);
+            ndev = objective(&nmu, &nb);
             h += 1;
         }
         let change = (ndev - dev).abs() / (ndev.abs() + 0.1);
-        beta = nb;
-        mu = nmu;
+        std::mem::swap(&mut beta, &mut nb);
+        std::mem::swap(&mut eta, &mut neta);
+        std::mem::swap(&mut mu, &mut nmu);
         dev = ndev;
         if change < 1e-8 {
             conv = true;
@@ -197,15 +238,21 @@ pub fn irls(y: &[f64], nf: &[f64], x: &[f64], m: usize, p: usize, alpha: f64) ->
         }
     }
     // information with the means floored at MIN_MU (a level near zero keeps a finite, conservative standard error)
-    let w: Vec<f64> = mu.iter().map(|u| u.max(MIN_MU) / (1.0 + alpha * u.max(MIN_MU))).collect();
-    let a = ridge_cols(util::xtwx(x, &w, m, p), x, m, p, RIDGE);
-    let cov = inv_spd(&a, p).unwrap_or_else(|| vec![f64::NAN; p * p]);
-    let hat: Vec<f64> = (0..m)
-        .map(|j| {
-            let xj: Vec<f64> = (0..p).map(|k| x[j + m * k]).collect();
-            w[j] * (0..p).map(|r| xj[r] * (0..p).map(|c| cov[r * p + c] * xj[c]).sum::<f64>()).sum::<f64>()
-        })
-        .collect();
+    for (w, u) in w.iter_mut().zip(&mu) {
+        *w = u.max(MIN_MU) / (1.0 + alpha * u.max(MIN_MU));
+    }
+    util::xtwx_into(x, &w, m, p, &mut a);
+    (0..p).for_each(|k| a[k * p + k] += ridge[k] + 1e-10);
+    let mut cov = vec![f64::NAN; p * p];
+    if util::cholesky_mut(&mut a, p) {
+        // symmetric: its rows are its columns
+        for (k, e) in cov.chunks_exact_mut(p).enumerate() {
+            e.fill(0.0);
+            e[k] = 1.0;
+            util::chol_solve_mut(&a, e, p);
+        }
+    }
+    let hat: Vec<f64> = (0..m).map(|j| w[j] * (0..p).map(|r| x[j + m * r] * (0..p).map(|c| cov[r * p + c] * x[j + m * c]).sum::<f64>()).sum::<f64>()).collect();
     (beta, cov, mu, hat, conv)
 }
 
