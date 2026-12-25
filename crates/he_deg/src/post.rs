@@ -99,7 +99,7 @@ pub fn post(name: &str, lfc: &[f64], se: &[f64], pt: Vec<f64>, qt: Vec<f64>, fol
     let mut real = units(&pt, &qt, lfc);
     let (lfdr, clfdr, perm_note) = match null {
         Null::Perm(mut null, splits) if !null.is_empty() => {
-            he_fdr::stratify(&mut real, &mut null, Rule::Own, splits.even, Default::default(), |_| true);
+            he_fdr::stratify(&mut real, &mut null, Rule::All, splits.even, Default::default(), |_| true);
             let c = he_fdr::curve_of(&real, &null, &splits, Rule::Own);
             dest.curve(dir, name, &c, samples)?;
             let l = c.lfdr.as_deref();

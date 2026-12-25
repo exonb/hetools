@@ -327,24 +327,27 @@ pub fn keep_units(real: &[Unit], null: &[Vec<Unit>], rule: Rule) -> Option<std::
 }
 
 /// The |dPSI| rule of a curve: `Own` = each unit's own limit (`Unit::lim`, the rule of the method's `sig`); `Fixed(d)` = |dPSI| >= d for every
-/// method (the common 0.1 of the published rules). The permutations and the tests are the same; only the filter of the stored units differs.
+/// method (the common 0.1 of the published rules); `All` = every tested unit: the lfdr and the clfdr (`Lfdr`). The permutations and the tests are the same; only the filter of the stored units differs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Rule {
     Own,
     Fixed(f64),
+    All,
 }
 
 impl Rule {
     pub fn keep(&self, u: &Unit) -> bool {
-        u.dpsi.abs() >= match self {
+        let least = match self {
             Rule::Own => u.lim,
             Rule::Fixed(d) => *d,
-        }
+            Rule::All => return true,
+        };
+        u.dpsi.abs() >= least
     }
     /// file name of the curve: `<method>.csv` for the own rule, `<method>_fixdpsi.csv` for the fixed one
     pub fn label(&self, method: &str) -> String {
         match self {
-            Rule::Own => method.to_string(),
+            Rule::Own | Rule::All => method.to_string(),
             Rule::Fixed(_) => format!("{method}_fixdpsi"),
         }
     }
@@ -452,7 +455,7 @@ pub fn rows_by_p(real: &[Unit], null: &[Vec<Unit>], rule: Rule) -> Vec<CurveRow>
         ps
     };
     let rp = sorted(real);
-    let np: Vec<Vec<f64>> = null.iter().map(|v| sorted(v)).collect();
+    let np: Vec<Vec<f64>> = he_par::map(null, |v| sorted(v));
     ALPHAS
         .iter()
         .map(|&t| {
@@ -479,7 +482,7 @@ pub fn rows_by_rank(real: &[Unit], null: &[Vec<Unit>], rule: Rule) -> Vec<CurveR
         ps
     };
     let rp = sorted(real);
-    let np: Vec<Vec<f64>> = null.iter().map(|v| sorted(v)).collect();
+    let np: Vec<Vec<f64>> = he_par::map(null, |v| sorted(v));
     TOPN.iter()
         .filter(|&&n| n <= rp.len())
         .map(|&n| {
@@ -511,15 +514,13 @@ pub fn p_hist(real: &[Unit], null: &[Vec<Unit>], rule: Rule) -> Vec<(u32, u32, u
     if !real.iter().any(|u| u.p.is_finite()) {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    for (k, v) in std::iter::once(real).chain(null.iter().map(|v| v.as_slice())).enumerate() {
+    let sets: Vec<&[Unit]> = std::iter::once(real).chain(null.iter().map(|v| v.as_slice())).collect();
+    let hist = he_par::map(&sets, |v| {
         let mut h = vec![0u32; NLP_BINS as usize + 1];
-        for u in v.iter().filter(|u| rule.keep(u) && u.p.is_finite()) {
-            h[nlp_bin(u.p) as usize] += 1;
-        }
-        out.extend(h.iter().enumerate().filter(|(_, &c)| c > 0).map(|(b, &c)| (k as u32, b as u32, c)));
-    }
-    out
+        v.iter().filter(|u| rule.keep(u) && u.p.is_finite()).for_each(|u| h[nlp_bin(u.p) as usize] += 1);
+        h
+    });
+    hist.iter().enumerate().flat_map(|(k, h)| h.iter().enumerate().filter(|(_, &c)| c > 0).map(move |(b, &c)| (k as u32, b as u32, c))).collect()
 }
 
 /// Calls of every permuted contrast at each nominal cut-off: (own rule q < alpha, p <= p_cut of the real calls); both with the |dPSI| rule.
@@ -528,9 +529,7 @@ pub fn perm_calls(rows: &[CurveRow], null: &[Vec<Unit>], rule: Rule) -> (Vec<Vec
 }
 
 fn perm_calls_ix(rows: &[CurveRow], nix: &[NullIx]) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
-    let pq = nix.iter().map(|n| rows.iter().map(|r| n.q_calls(r.alpha)).collect()).collect();
-    let pp = nix.iter().map(|n| rows.iter().map(|r| n.p_calls(r.p_cut, r.alpha)).collect()).collect();
-    (pq, pp)
+    he_par::map(nix, |n| (rows.iter().map(|r| n.q_calls(r.alpha)).collect(), rows.iter().map(|r| n.p_calls(r.p_cut, r.alpha)).collect())).into_iter().unzip()
 }
 
 /// The most of the real group difference a permutation may keep for the clfdr: 5 v 5 keeps a fifth (4 v 5 a tenth), 3 v 3 a third.
@@ -550,6 +549,8 @@ pub fn splits_of(n1: usize, n2: usize, p: &Params) -> Curve {
 
 /// The curve of one |dPSI| rule from the real and permuted units; `splits` gives the permutations.
 pub fn curve_of(real: &[Unit], null: &[Vec<Unit>], splits: &Curve, rule: Rule) -> Curve {
+    // the posterior is one per family, of every tested unit: it comes with the own-rule curve
+    let post = rule == Rule::Own;
     let ((rows, perm_q, perm_p), (by_kind, (rows_p, rows_n, hist, units, lfdr))) = he_par::join(
         || {
             let nix = null_ix(null, rule);
@@ -562,7 +563,7 @@ pub fn curve_of(real: &[Unit], null: &[Vec<Unit>], splits: &Curve, rule: Rule) -
                 || rows_by_kind(real, null, rule),
                 || {
                     let units = if rule == Rule::Own { keep_units(real, null, rule) } else { None };
-                    (rows_by_p(real, null, rule), rows_by_rank(real, null, rule), p_hist(real, null, rule), units, crate::Lfdr::of(real, null, rule).map(std::sync::Arc::new))
+                    (rows_by_p(real, null, rule), rows_by_rank(real, null, rule), p_hist(real, null, rule), units, post.then(|| crate::Lfdr::of(real, null, Rule::All)).flatten().map(std::sync::Arc::new))
                 },
             )
         },
@@ -612,7 +613,7 @@ pub fn sum_curve(fams: &[&Curve], real: &[&[Unit]], null: &[Vec<Vec<Unit>>], spl
         hist: p_hist(&real_all, &null_all, rule),
         units: if rule == Rule::Own { keep_units(&real_all, &null_all, rule) } else { None },
         by_kind: rows_by_kind(&real_all, &null_all, rule),
-        lfdr: crate::Lfdr::of(&real_all, &null_all, rule).map(std::sync::Arc::new),
+        lfdr: (rule == Rule::Own).then(|| crate::Lfdr::of(&real_all, &null_all, Rule::All)).flatten().map(std::sync::Arc::new),
     }
 }
 
@@ -666,6 +667,7 @@ fn rows_table(rows: &[(&str, &CurveRow)], c: &Curve, rule: Rule, typed: bool) ->
     }
     let (rule_s, lim) = match rule {
         Rule::Own => ("own", f64::NAN),
+        Rule::All => ("all", f64::NAN),
         Rule::Fixed(d) => ("fixed", d),
     };
     let n = rows.len();

@@ -5,8 +5,9 @@
 //! that hold at least one real unit, made non-decreasing towards the larger p (pool adjacent violators, weighted by the real counts) and
 //! kept <= 1; P(real) = 1 - lfdr. The mean lfdr of the units above a cut-off is the curve's own estimate there (`fdr_est` of the raw-p
 //! curve); the lfdr of one unit is what that unit alone carries.
-//! The share of nulls is taken as 1 (the units of a |dPSI| rule are not all units: the real labels pass the rule more often than the
-//! permuted ones, so it cannot be read from the large p): the posterior is conservative, like the curve.
+//! The units are all the tested ones (`Rule::All`), never those past a |dPSI| limit: the real labels pass a limit more often than the
+//! permuted ones, so the two sides would not be the same units, and the units below the limit would read a curve they are not in. The
+//! effect is read once, by the call rule. The share of nulls is taken as 1: the posterior is conservative, like the curve.
 use crate::cond::{self, Pos};
 use crate::{nlp_bin, Rule, Unit, NLP_BIN, NLP_BINS};
 
@@ -118,10 +119,13 @@ impl Lfdr {
         if null.is_empty() || r.iter().all(|&x| x == 0) {
             return None;
         }
-        for (v, &wv) in null.iter().zip(w) {
-            for u in v.iter().filter(|u| rule.keep(u) && score(u).is_finite()) {
-                n[nlp_bin(score(u)) as usize] += wv;
-            }
+        let hist = he_par::map(null, |v| {
+            let mut h = vec![0u32; nb];
+            v.iter().filter(|u| rule.keep(u) && score(u).is_finite()).for_each(|u| h[nlp_bin(score(u)) as usize] += 1);
+            h
+        });
+        for (h, &wv) in hist.iter().zip(w) {
+            n.iter_mut().zip(h).for_each(|(a, &c)| *a += wv * c as f64);
         }
         let knots = cond::knots(real, null, w, nb, |u| (rule.keep(u) && score(u).is_finite()).then(|| nlp_bin(score(u)) as usize));
         Some(Lfdr { knots, ..Self::from_counts(r, n, top)? })

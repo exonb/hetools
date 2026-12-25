@@ -93,34 +93,45 @@ fn key(i: usize, u: &Unit) -> usize {
 /// The stability of the units (`Stable`) from the null sets; None with fewer than `MIN_SETS`.
 pub fn stability(null: &[Vec<Unit>], ids: usize, st: Stability) -> Option<Stable> {
     (null.len() >= MIN_SETS).then(|| {
-        std::array::from_fn(|f| {
-            // the null -log10 p of every unit in the sets of this half, one row per unit
-            let h = (null.len() + 1 - f) / 2;
-            let mut m = vec![st.absent as f32; ids * h];
-            for (c, v) in null.iter().skip(f).step_by(2).enumerate() {
-                for (i, u) in v.iter().enumerate() {
-                    m[key(i, u) * h + c] = nlp(u);
-                }
+        // the null -log10 p of every unit, one column per set
+        let m: Vec<Vec<f32>> = he_par::map(null, |v| {
+            let mut c = vec![st.absent as f32; ids];
+            for (i, u) in v.iter().enumerate() {
+                c[key(i, u)] = nlp(u);
             }
-            he_par::map_range(ids, |k| quantile(&mut m[k * h..(k + 1) * h].to_vec(), st.q))
+            c
+        });
+        std::array::from_fn(|f| {
+            let half: Vec<&[f32]> = m.iter().skip(f).step_by(2).map(|c| &c[..]).collect();
+            he_par::map_pieces(ids, |r| {
+                let mut row = vec![0f32; half.len()];
+                r.map(|k| {
+                    row.iter_mut().zip(&half).for_each(|(x, c)| *x = c[k]);
+                    quantile(&mut row, st.q)
+                })
+                .collect::<Vec<f32>>()
+            })
+            .concat()
         })
     })
 }
 
 /// Give every unit its place (`Unit::pos`) between the knots of its stability `x`, spread over the real units of `rule` and `counts`.
 pub fn place_units(x: &Stable, real: &mut [Unit], null: &mut [Vec<Unit>], rule: Rule, counts: impl Fn(&Unit) -> bool) {
-    for (f, x) in x.iter().enumerate() {
+    let knots: [Vec<f32>; 2] = std::array::from_fn(|f| {
+        let x = &x[f];
         let mut near: Vec<f32> = real.iter().enumerate().filter(|(_, u)| rule.keep(u) && u.rank_value() < CUT_P && counts(u)).map(|(i, u)| x[key(i, u)]).filter(|v| !v.is_nan()).collect();
         near.sort_unstable_by(f32::total_cmp);
         let g = (near.len() / PER_CLASS).clamp(1, CLASSES);
         let mut knots: Vec<f32> = (0..g).map(|c| sorted_quantile(&near, (c as f64 + 0.5) / g as f64)).filter(|v| !v.is_nan()).collect();
         knots.dedup();
-        for v in std::iter::once(real as &mut [Unit]).chain(null.iter_mut().skip(1 - f).step_by(2).map(|v| v.as_mut_slice())) {
-            for (i, u) in v.iter_mut().enumerate() {
-                u.pos[f] = place(&knots, x[key(i, u)]);
-            }
-        }
-    }
+        knots
+    });
+    let put = |v: &mut [Unit], f: usize| v.iter_mut().enumerate().for_each(|(i, u)| u.pos[f] = place(&knots[f], x[f][key(i, u)]));
+    (0..2).for_each(|f| put(real, f));
+    // a null set is placed by the fold that does not hold it
+    let mut sets: Vec<(usize, &mut Vec<Unit>)> = null.iter_mut().enumerate().collect();
+    he_par::for_each_mut(&mut sets, |(j, v)| put(v, 1 - *j % 2));
 }
 
 /// Both steps: every unit its place by its stability. A unit is the same in every set by its `Unit::id`, or by its index when the ids are
@@ -145,7 +156,7 @@ fn between(pos: f32, g: usize) -> (usize, usize, f64) {
 
 /// The curves of the knots of either fold (per knot the lfdr of every score bin): real units against the null units placed by that fold,
 /// the sets of weight `w`, `bin` the score bin of a unit the curve counts.
-pub(crate) fn knots(real: &[Unit], null: &[Vec<Unit>], w: &[f64], nb: usize, bin: impl Fn(&Unit) -> Option<usize>) -> [Vec<Vec<f64>>; 2] {
+pub(crate) fn knots(real: &[Unit], null: &[Vec<Unit>], w: &[f64], nb: usize, bin: impl Fn(&Unit) -> Option<usize> + Sync) -> [Vec<Vec<f64>>; 2] {
     let all_w: f64 = w.iter().sum();
     std::array::from_fn(|f| {
         let top = real.iter().map(|u| u.pos[f]).filter(|p| !p.is_nan()).fold(f32::NAN, f32::max);
@@ -153,20 +164,23 @@ pub(crate) fn knots(real: &[Unit], null: &[Vec<Unit>], w: &[f64], nb: usize, bin
             return Vec::new();
         }
         let g = top.ceil() as usize + 1;
-        let hist = |v: &[Unit], wt: f64, h: &mut Vec<Vec<f64>>| {
+        let hist = |v: &[Unit]| {
+            let mut h = vec![vec![0f64; nb]; g];
             for u in v.iter().filter(|u| !u.pos[f].is_nan()) {
                 let Some(b) = bin(u) else { continue };
                 let (lo, hi, t) = between(u.pos[f], g);
-                h[lo][b] += wt * (1.0 - t);
-                h[hi][b] += wt * t;
+                h[lo][b] += 1.0 - t;
+                h[hi][b] += t;
             }
+            h
         };
-        let (mut r, mut n) = (vec![vec![0f64; nb]; g], vec![vec![0f64; nb]; g]);
-        hist(real, 1.0, &mut r);
+        let r = hist(real);
+        let mut n = vec![vec![0f64; nb]; g];
         // the sets this fold reads stand for all of them
         let own: f64 = null.iter().zip(w).skip(1 - f).step_by(2).map(|x| x.1).sum();
-        for (v, &wv) in null.iter().zip(w).skip(1 - f).step_by(2) {
-            hist(v, wv * all_w / own, &mut n);
+        let sets: Vec<(&Vec<Unit>, f64)> = null.iter().zip(w).skip(1 - f).step_by(2).map(|(v, &wv)| (v, wv * all_w / own)).collect();
+        for (h, (_, wt)) in he_par::map(&sets, |(v, _)| hist(v)).iter().zip(&sets) {
+            n.iter_mut().flatten().zip(h.iter().flatten()).for_each(|(a, x)| *a += wt * x);
         }
         let pool = |h: &[Vec<f64>]| -> Vec<f64> { (0..nb).map(|b| h.iter().map(|x| x[b]).sum()).collect() };
         let (rp, np) = (pool(&r), pool(&n));

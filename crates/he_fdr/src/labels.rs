@@ -125,11 +125,12 @@ pub fn summarize(name: &str, fams: &[Family], call: Call) -> MethodPlaces {
     let n_perm = fams.iter().map(|f| f.null.len()).max().unwrap_or(0);
     let mut k: HashMap<u32, u32> = HashMap::new();
     let mut tot = 0usize;
-    for j in 0..n_perm {
-        let s: HashSet<u32> = fams
-            .iter()
+    let called: Vec<HashSet<u32>> = he_par::map_range(n_perm, |j| {
+        fams.iter()
             .flat_map(|f| f.null.get(j).map_or(&[][..], |v| &v[..]).iter().filter(placed).filter(|u| call.of(u, f.post).1).map(|u| u.place))
-            .collect();
+            .collect()
+    });
+    for s in called {
         tot += s.len();
         for p in s {
             *k.entry(p).or_insert(0) += 1;
