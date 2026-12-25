@@ -147,7 +147,7 @@ fn model_nulls(spec: &ModelSpec, ts: &TestSpec, tp: &mfit::TestPlan, mc: &ModelC
             let (pt, qt) = post::treat(&t.lfc, &t.se, &t.df2, &t.pvalue, &t.padj, cfg.treat);
             post::units(&pt, &qt, &t.lfc)
         });
-        return Ok(Some((units, he_fdr::Curve { n_perm: flips.len(), n_available, balanced: true, ..Default::default() })));
+        return Ok(Some((units, he_fdr::Curve { n_perm: flips.len(), n_available, balanced: true, even: true, ..Default::default() })));
     }
     let (perms, n_available, balanced) = perm::model_perms(spec, ts, cfg.perm, cfg.seed);
     if perms.is_empty() {
@@ -164,7 +164,7 @@ fn model_nulls(spec: &ModelSpec, ts: &TestSpec, tp: &mfit::TestPlan, mc: &ModelC
     })
     .into_iter()
     .collect::<Result<Vec<_>>>()?;
-    Ok(Some((units, he_fdr::Curve { n_perm: perms.len(), n_available, balanced, splits: perms, ..Default::default() })))
+    Ok(Some((units, he_fdr::Curve { n_perm: perms.len(), n_available, balanced, even: balanced, splits: perms, ..Default::default() })))
 }
 
 /// The genes as the hidden factors read them: log2 counts per million (the well expressed ones: 10 reads a sample on average)

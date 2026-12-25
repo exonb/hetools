@@ -5,12 +5,13 @@
 //! - [`out`]: the tables as columns, filed by the program ([`out::Sink`]); text only for a file ([`out::Files`]).
 //! - [`curve`]: splits, curves, tables (`<label>`, `_recommend`, `_permutations`, `_rawp`, `_topn`, `_nullhist`, `_lfdr`, `_units`, svg).
 //! - [`posterior`]: the local fdr of every unit's score from the permutations (P(real) = 1 - lfdr); a curve holds its own (`Curve::lfdr`).
+//! - [`cond`]: the clfdr: that posterior given the unit's own stability under the permutations; it ranks and calls the units.
 //! - [`kinds`]: the names of the unit types (the false calls are counted per type too: `<label>_by_type.csv`).
 //! - [`locate`]: an optional table of places (the exact region of each unit) (their best ones are written with the place).
 //! - [`run_contrast`]: the scheduler of one contrast.
 use anyhow::Result;
 
-
+pub mod cond;
 pub mod curve;
 pub mod labels;
 pub mod kinds;
@@ -20,6 +21,7 @@ pub mod posterior;
 pub mod empirical;
 
 pub use curve::{choose_splits, curve_of, curves_of, nlp_bin, rules, splits_of, strata_perms, sum_curve, write_both, Curve, CurveRow, Rule, Unit, ALPHAS, NLP_BIN, NLP_BINS};
+pub use cond::{stratify, Pos, Stability, POS_NONE};
 pub use posterior::Lfdr;
 
 /// The permutations of the curves.

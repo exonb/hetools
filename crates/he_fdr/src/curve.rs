@@ -88,6 +88,8 @@ pub struct Curve {
     pub n_available: usize,
     /// the groups of the permutations are exactly balanced (equal share of each real group)
     pub balanced: bool,
+    /// the permuted groups keep at most `MAX_KEPT` of the real group difference: a unit's behaviour under them is its own (`crate::cond`)
+    pub even: bool,
     /// permutations: sample positions (contrast columns, experiment samples first) of the permuted experiment group
     pub splits: Vec<Vec<usize>>,
     /// per permutation and nominal cut-off (ALPHAS): the calls of the permuted contrast at its own rule, q < alpha and the |dPSI| rule of the curve
@@ -266,12 +268,15 @@ pub struct Unit {
     /// the effects the call rule reads (`labels::Call`): dPSI as a share of the larger group PSI, and the plain dPSI (`new`: both `dpsi`)
     pub pct: f64,
     pub raw: f64,
+    /// the unit across the real and the permuted sets (`locate::NONE`: its index), and its stability there (`crate::cond::stratify`)
+    pub id: u32,
+    pub pos: crate::cond::Pos,
 }
 
 impl Unit {
     /// `lim` falls back to `fixed` where the unit has none
     pub fn new(p: f64, q: f64, dpsi: f64, lim: f64, fixed: f64) -> Self {
-        Unit { p, q, dpsi, lim: if lim.is_finite() { lim } else { fixed }, cut: p, q_in: 0.0, place: crate::locate::NONE, kind: 0, pct: dpsi, raw: dpsi }
+        Unit { p, q, dpsi, lim: if lim.is_finite() { lim } else { fixed }, cut: p, q_in: 0.0, place: crate::locate::NONE, kind: 0, pct: dpsi, raw: dpsi, id: crate::locate::NONE, pos: crate::cond::POS_NONE }
     }
     /// the effects of the call rule: `pct` (dPSI as a share of the larger group PSI) and `raw` (the plain dPSI)
     pub fn effects(mut self, pct: f64, raw: f64) -> Self {
@@ -287,6 +292,10 @@ impl Unit {
     }
     pub fn at(mut self, place: u32) -> Self {
         self.place = place;
+        self
+    }
+    pub fn id(mut self, id: u32) -> Self {
+        self.id = id;
         self
     }
     /// the type of the unit (`crate::kinds::id`)
@@ -524,10 +533,19 @@ fn perm_calls_ix(rows: &[CurveRow], nix: &[NullIx]) -> (Vec<Vec<usize>>, Vec<Vec
     (pq, pp)
 }
 
+/// The most of the real group difference a permutation may keep for the clfdr: 5 v 5 keeps a fifth (4 v 5 a tenth), 3 v 3 a third.
+pub const MAX_KEPT: f64 = 0.2;
+
+/// The largest part of the real group difference the `splits` (of `n1` + `n2` samples) keep: the real share of the one permuted group
+/// less that of the other.
+pub fn kept(splits: &[Vec<usize>], n1: usize, n2: usize) -> f64 {
+    splits.iter().map(|s| s.iter().filter(|&&i| i < n1).count() as f64).map(|k| (k / n1 as f64 - (n1 as f64 - k) / n2 as f64).abs()).fold(0.0, f64::max)
+}
+
 /// The permutations of a contrast (sample positions of the permuted experiment group, experiment samples first) and how balanced they are.
 pub fn splits_of(n1: usize, n2: usize, p: &Params) -> Curve {
     let (splits, available, balanced) = choose_splits(n1, n2, p.perm, p.seed);
-    Curve { rows: Vec::new(), n_perm: splits.len(), n_available: available, balanced, splits, ..Default::default() }
+    Curve { rows: Vec::new(), n_perm: splits.len(), n_available: available, balanced, even: kept(&splits, n1, n2) <= MAX_KEPT + 1e-9, splits, ..Default::default() }
 }
 
 /// The curve of one |dPSI| rule from the real and permuted units; `splits` gives the permutations.
@@ -549,7 +567,7 @@ pub fn curve_of(real: &[Unit], null: &[Vec<Unit>], splits: &Curve, rule: Rule) -
             )
         },
     );
-    Curve { rows, n_perm: splits.n_perm, n_available: splits.n_available, balanced: splits.balanced, splits: splits.splits.clone(), perm_q, perm_p, rows_p, rows_n, hist, units, by_kind, lfdr }
+    Curve { rows, n_perm: splits.n_perm, n_available: splits.n_available, balanced: splits.balanced, even: splits.even, splits: splits.splits.clone(), perm_q, perm_p, rows_p, rows_n, hist, units, by_kind, lfdr }
 }
 
 /// The curves of both rules (`rules(min_dpsi)`: own, fixed).
@@ -564,7 +582,9 @@ pub fn curves_of(real: &[Unit], null: &[Vec<Unit>], splits: &Curve, min_dpsi: f6
 /// `real` / `null` = their units (per family; per permutation, per family).
 pub fn sum_curve(fams: &[&Curve], real: &[&[Unit]], null: &[Vec<Vec<Unit>>], splits: &Curve, rule: Rule) -> Curve {
     let np = splits.splits.len();
-    let real_all: Vec<Unit> = real.iter().flat_map(|v| v.iter().copied()).collect();
+    // the families' knots are their own: the pooled curve is the marginal one
+    let bare = |u: &Unit| Unit { pos: crate::cond::POS_NONE, ..*u };
+    let real_all: Vec<Unit> = real.iter().flat_map(|v| v.iter().map(bare)).collect();
     let rows: Vec<CurveRow> = (0..ALPHAS.len())
         .map(|a| {
             let real_calls: usize = fams.iter().map(|f| f.rows[a].real_calls).sum();
@@ -577,12 +597,13 @@ pub fn sum_curve(fams: &[&Curve], real: &[&[Unit]], null: &[Vec<Vec<Unit>>], spl
         })
         .collect();
     let sum = |pick: &dyn Fn(&Curve) -> &Vec<Vec<usize>>| -> Vec<Vec<usize>> { (0..np).map(|j| (0..ALPHAS.len()).map(|a| fams.iter().map(|f| pick(f)[j][a]).sum()).collect()).collect() };
-    let null_all: Vec<Vec<Unit>> = null.iter().map(|n| n.iter().flatten().copied().collect()).collect();
+    let null_all: Vec<Vec<Unit>> = null.iter().map(|n| n.iter().flatten().map(bare).collect()).collect();
     Curve {
         rows,
         n_perm: splits.n_perm,
         n_available: splits.n_available,
         balanced: splits.balanced,
+        even: splits.even,
         splits: splits.splits.clone(),
         perm_q: sum(&|f| &f.perm_q),
         perm_p: sum(&|f| &f.perm_p),
@@ -887,6 +908,12 @@ mod tests {
         u.sort_unstable();
         u.dedup();
         assert_eq!(u.len(), 18);
+    }
+
+    #[test]
+    fn only_the_least_even_designs_keep_too_much() {
+        let even = |a, b| splits_of(a, b, &Params { perm: 20, seed: 1 }).even;
+        assert!(even(4, 4) && even(4, 5) && even(5, 5) && !even(3, 3));
     }
 
     #[test]

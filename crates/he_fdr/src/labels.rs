@@ -43,7 +43,7 @@ pub fn calls(score: f64, cut: f64, pct: f64, dpsi: f64, eff: Effect) -> bool {
     score < cut && eff.keeps(pct, dpsi)
 }
 
-/// The call rule of a unit of a family: its lfdr (the family's posterior at its score, `Unit::rank_value`) below `lfdr`; a family
+/// The call rule of a unit of a family: its clfdr (the family's posterior at its score and stability, `Lfdr::of_unit`) below `lfdr`; a family
 /// without a posterior: its BH q below `fdr`. The effect rule on the unit's `pct` and `raw` either way.
 #[derive(Clone, Copy, Debug)]
 pub struct Call {
@@ -53,10 +53,10 @@ pub struct Call {
 }
 
 impl Call {
-    /// the unit's score (its lfdr; its q without a posterior) and whether it is called
+    /// the unit's score (its clfdr; its q without a posterior) and whether it is called
     pub fn of(&self, u: &Unit, post: Option<&Lfdr>) -> (f64, bool) {
         let (s, cut) = match post {
-            Some(l) => (l.at(u.rank_value()), self.lfdr),
+            Some(l) => (l.of_unit(u), self.lfdr),
             None => (u.q, self.fdr),
         };
         (s, calls(s, cut, u.pct, u.raw, self.eff))
@@ -75,7 +75,7 @@ pub struct Family<'a> {
 pub struct Real {
     pub p: f64,
     pub q: f64,
-    /// the call's score: the lfdr (the BH q of a family without a posterior)
+    /// the call's score: the clfdr (the BH q of a family without a posterior)
     pub lfdr: f64,
     /// the call's effect (`Unit::pct`)
     pub dpsi: f64,

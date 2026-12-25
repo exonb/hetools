@@ -81,6 +81,23 @@ pub fn null_used(test: &str, rank: usize, why: &str) -> Finding {
     Finding { stage: "test", scope: Scope::Test(test.into()), check: "null", value: rank as f64, limit: f64::NAN, level, note: why.into() }
 }
 
+/// Whether a test's units are ranked and called by the clfdr (given their own behaviour under the permutations) or fall back to the
+/// lfdr: `sets` permutations of the `least` it needs, `kept` = the part of the real difference the permuted groups keep (NaN: not
+/// known, a model test), at most `most`; `even`: the permutations pass.
+pub fn conditional(test: &str, sets: usize, least: usize, kept: f64, most: f64, even: bool) -> Finding {
+    let back = "ranked and called by the lfdr instead (clfdr = lfdr): a unit that is unstable under permuted labels is not told from a quiet one of the same p";
+    let (level, note) = if sets < least {
+        (Level::Warn, format!("{sets} permutations, the clfdr needs {least}: {back}"))
+    } else if !even && kept.is_finite() {
+        (Level::Warn, format!("the permuted groups keep {:.0}% of the real difference (at most {:.0}% for the clfdr): {back}; more samples per group help (4 v 4 keeps none)", kept * 100.0, most * 100.0))
+    } else if !even {
+        (Level::Warn, format!("the permuted groups are not balanced: {back}"))
+    } else {
+        (Level::Pass, format!("clfdr from {sets} permutations"))
+    };
+    Finding { stage: "test", scope: Scope::Test(test.into()), check: "clfdr", value: kept, limit: most, level, note }
+}
+
 /// An empirical null fitted on a family's p (its width `sigma0`, null share `pi0`), or not fitted (`err`: the family falls back to
 /// BH).
 pub fn empirical(test: &str, family: &str, fit: Result<(f64, f64), &str>) -> Finding {

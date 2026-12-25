@@ -7,6 +7,7 @@
 //! curve); the lfdr of one unit is what that unit alone carries.
 //! The share of nulls is taken as 1 (the units of a |dPSI| rule are not all units: the real labels pass the rule more often than the
 //! permuted ones, so it cannot be read from the large p): the posterior is conservative, like the curve.
+use crate::cond::{self, Pos};
 use crate::{nlp_bin, Rule, Unit, NLP_BIN, NLP_BINS};
 
 /// The local fdr of every score bin (index = `nlp_bin`); NaN where the curve has no unit.
@@ -18,6 +19,8 @@ pub struct Lfdr {
     pub null: Vec<f64>,
     /// the last bin (p at or below 10^-(top x NLP_BIN) share it); 0 = `NLP_BINS`
     pub top: u32,
+    /// [clfdr] per fold and knot of the stability the lfdr of every bin (`crate::cond`); empty without placed units
+    pub knots: [Vec<Vec<f64>>; 2],
 }
 
 /// `nlp_bin` with its last bin at `top`
@@ -32,6 +35,55 @@ fn bin_to(p: f64, top: u32) -> u32 {
         return top;
     }
     ((-p.log10() / NLP_BIN).floor() as i64).clamp(0, top as i64) as u32
+}
+
+/// The lfdr of every bin from its real (`r`) and expected null (`n`) units: see `Lfdr::from_counts`.
+pub(crate) fn steps(r: &[f64], n: &[f64]) -> Vec<f64> {
+    let nb = r.len();
+    // runs of bins from the most significant down, each closed once it holds a real unit; the permuted units beyond the last real one
+    // join the last run
+    let mut runs: Vec<(usize, usize, f64, f64)> = Vec::new(); // (most significant bin, least significant bin, real, null)
+    let (mut hi, mut rr, mut nn) = (nb - 1, 0f64, 0f64);
+    for b in (0..nb).rev() {
+        rr += r[b];
+        nn += n[b];
+        if rr > 0.0 {
+            runs.push((hi, b, rr, nn));
+            (rr, nn) = (0.0, 0.0);
+            hi = b.saturating_sub(1);
+        }
+    }
+    if let Some(last) = runs.last_mut() {
+        last.3 += nn;
+        last.1 = 0;
+    }
+    // pool adjacent violators: non-decreasing from the most significant run on, weights = real counts
+    let mut blocks: Vec<(f64, f64, usize)> = Vec::new(); // (weighted sum, weight, runs)
+    for &(_, _, rr, nn) in &runs {
+        blocks.push((nn, rr, 1));
+        while blocks.len() > 1 {
+            let k = blocks.len();
+            if blocks[k - 2].0 / blocks[k - 2].1 > blocks[k - 1].0 / blocks[k - 1].1 {
+                let b = blocks.pop().expect("a block");
+                let a = blocks.last_mut().expect("a block");
+                (a.0, a.1, a.2) = (a.0 + b.0, a.1 + b.1, a.2 + b.2);
+            } else {
+                break;
+            }
+        }
+    }
+    let mut bins = vec![f64::NAN; nb];
+    let mut k = 0;
+    for (s, w, c) in blocks {
+        let v = (s / w).min(1.0);
+        for &(hi, lo, _, _) in &runs[k..k + c] {
+            for x in &mut bins[lo..=hi] {
+                *x = v;
+            }
+        }
+        k += c;
+    }
+    bins
 }
 
 impl Lfdr {
@@ -71,61 +123,19 @@ impl Lfdr {
                 n[nlp_bin(score(u)) as usize] += wv;
             }
         }
-        Self::from_counts(r, n, top)
+        let knots = cond::knots(real, null, w, nb, |u| (rule.keep(u) && score(u).is_finite()).then(|| nlp_bin(score(u)) as usize));
+        Some(Lfdr { knots, ..Self::from_counts(r, n, top)? })
     }
 
     /// The posterior from the real units per score bin (`r`) and the null units expected there (`n`), bins up to `top`: runs of bins
     /// from the most significant down, each closed once it holds a real unit, the ratio pooled to be non-decreasing towards the larger p
     /// and kept <= 1. Shared by the permutation posterior and the empirical null (`crate::empirical`).
     pub(crate) fn from_counts(r: Vec<u32>, n: Vec<f64>, top: u32) -> Option<Lfdr> {
-        let nb = top as usize + 1;
         if r.iter().all(|&x| x == 0) {
             return None;
         }
-        // runs of bins from the most significant down, each closed once it holds a real unit; the permuted units beyond the last real one
-        // join the last run
-        let mut runs: Vec<(usize, usize, f64, f64)> = Vec::new(); // (most significant bin, least significant bin, real, null)
-        let (mut hi, mut rr, mut nn) = (nb - 1, 0f64, 0f64);
-        for b in (0..nb).rev() {
-            rr += r[b] as f64;
-            nn += n[b];
-            if rr > 0.0 {
-                runs.push((hi, b, rr, nn));
-                (rr, nn) = (0.0, 0.0);
-                hi = b.saturating_sub(1);
-            }
-        }
-        if let Some(last) = runs.last_mut() {
-            last.3 += nn;
-            last.1 = 0;
-        }
-        // pool adjacent violators: non-decreasing from the most significant run on, weights = real counts
-        let mut blocks: Vec<(f64, f64, usize)> = Vec::new(); // (weighted sum, weight, runs)
-        for &(_, _, rr, nn) in &runs {
-            blocks.push((nn, rr, 1));
-            while blocks.len() > 1 {
-                let k = blocks.len();
-                if blocks[k - 2].0 / blocks[k - 2].1 > blocks[k - 1].0 / blocks[k - 1].1 {
-                    let b = blocks.pop().expect("a block");
-                    let a = blocks.last_mut().expect("a block");
-                    (a.0, a.1, a.2) = (a.0 + b.0, a.1 + b.1, a.2 + b.2);
-                } else {
-                    break;
-                }
-            }
-        }
-        let mut bins = vec![f64::NAN; nb];
-        let mut k = 0;
-        for (s, w, c) in blocks {
-            let v = (s / w).min(1.0);
-            for &(hi, lo, _, _) in &runs[k..k + c] {
-                for x in &mut bins[lo..=hi] {
-                    *x = v;
-                }
-            }
-            k += c;
-        }
-        Some(Lfdr { bins, real: r, null: n, top })
+        let bins = steps(&r.iter().map(|&x| x as f64).collect::<Vec<_>>(), &n);
+        Some(Lfdr { bins, real: r, null: n, top, knots: Default::default() })
     }
 
     /// the local fdr of a unit of score `s` (raw p; the view's q without one); NaN when `s` is not finite
@@ -133,8 +143,24 @@ impl Lfdr {
         if !s.is_finite() {
             return f64::NAN;
         }
-        let top = if self.top == 0 { NLP_BINS } else { self.top };
-        self.bins.get(bin_to(s, top) as usize).copied().unwrap_or(f64::NAN)
+        self.bins.get(self.bin(s)).copied().unwrap_or(f64::NAN)
+    }
+
+    fn bin(&self, s: f64) -> usize {
+        bin_to(s, if self.top == 0 { NLP_BINS } else { self.top }) as usize
+    }
+
+    /// [clfdr] the local fdr at score `s` given the unit's stability (`pos`, `crate::cond`); the marginal one (`at`) without it
+    pub fn cond(&self, s: f64, pos: Pos) -> f64 {
+        if !s.is_finite() {
+            return f64::NAN;
+        }
+        cond::read(&self.knots, self.bin(s), pos).unwrap_or_else(|| self.at(s))
+    }
+
+    /// [clfdr] `cond` of a unit
+    pub fn of_unit(&self, u: &Unit) -> f64 {
+        self.cond(u.rank_value(), u.pos)
     }
 
     /// `<label>_lfdr` rows: (lower edge of the bin in -log10 p, real units, mean permuted units, lfdr, real units at or above the bin,
