@@ -334,7 +334,7 @@ fn contrast_nulls(cfg: &Cfg, n1: usize, n2: usize, test: &(dyn Fn(&[usize]) -> R
     }
     let units = he_fdr::window(&splits.splits, he_fdr::side(), |s| -> Result<Vec<he_fdr::Unit>> {
         let r = test(s)?;
-        let (pt, qt) = post::treat(&r.lfc, &r.se, &r.pvalue, &r.padj, cfg.treat);
+        let (pt, qt) = post::treat(&r.lfc, &r.se, &[], &r.pvalue, &r.padj, cfg.treat);
         Ok(post::units(&pt, &qt, &r.lfc))
     })
     .into_iter()
@@ -381,7 +381,7 @@ pub fn contrasts(d: &DesignView, p: &Plan, sf: &SharedFit, cfg: &Cfg, dest: &imp
         };
         let names: Vec<String> = c.g1.iter().chain(c.g2).map(|&j| d.samples[j].clone()).collect();
         let finish = |res: he_nbglm::Res, base_mean: Vec<f64>, alone: bool, null: Option<(Vec<Vec<he_fdr::Unit>>, he_fdr::Curve)>| -> Result<ContrastDeg> {
-            let (pt, qt) = post::treat(&res.lfc, &res.se, &res.pvalue, &res.padj, cfg.treat);
+            let (pt, qt) = post::treat(&res.lfc, &res.se, &[], &res.pvalue, &res.padj, cfg.treat);
             let (post, note) = post::post(c.name, &res.lfc, &res.se, pt, qt, cfg.treat, null.into(), &names, dest, "fdr_curve")?;
             say(&format!("{}: {}", c.name, note));
             Ok(ContrastDeg { name: c.name.to_string(), base_mean, res, post, alone })

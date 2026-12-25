@@ -70,6 +70,8 @@ pub struct DesignTest {
     /// z (one degree of freedom) or the Wald chi-square (several)
     pub stat: Vec<f64>,
     pub df: usize,
+    /// denominator degrees of freedom per gene (a random-effects mean: t or F); empty = infinite (the Wald tests)
+    pub df2: Vec<f64>,
     pub pvalue: Vec<f64>,
     pub padj: Vec<f64>,
     pub cooks_outlier: usize,
@@ -396,7 +398,7 @@ fn finish(f: &DesignFit, m: usize, lfc: Vec<f64>, se: Vec<f64>, stat: Vec<f64>, 
     let (theta, cut, keep) = crate::results::independent_filter(&f.base_mean, &pvalue);
     let kept: Vec<f64> = (0..pvalue.len()).map(|i| if keep[i] { pvalue[i] } else { f64::NAN }).collect();
     let padj = bh(&kept);
-    DesignTest { lfc, se, stat, df, pvalue, padj, cooks_outlier, filter_theta: theta, filter_cutoff: cut }
+    DesignTest { lfc, se, stat, df, df2: Vec::new(), pvalue, padj, cooks_outlier, filter_theta: theta, filter_cutoff: cut }
 }
 
 /// Wald test of the linear combination `c` of the coefficients (c·β on the natural-log scale; reported on the log2 scale).
@@ -473,29 +475,43 @@ pub fn flip(f0: &DesignFit, d0: &DesignData, keep: &[usize], x: &[f64], p: usize
 /// Test of an effect from its estimates in several parts (`cs`: one combination per part, e.g. the effect within every study): per gene
 /// the parts' (c·β, variance) on the natural-log scale go to `combine`, which returns per gene (estimate, standard error, p) on that
 /// scale (a random-effects mean).
-pub fn wald_meta(f: &DesignFit, m: usize, cs: &[Vec<f64>], combine: &dyn Fn(&[Vec<(f64, f64)>]) -> Vec<(f64, f64, f64)>) -> DesignTest {
+pub fn wald_meta(f: &DesignFit, m: usize, levels: &[&[Vec<f64>]], combine: &dyn Fn(&[Vec<(Vec<f64>, Vec<f64>)>]) -> Vec<Combined>) -> DesignTest {
     let (n, p) = (f.nz.len(), f.p);
     let ln2 = std::f64::consts::LN_2;
-    let parts: Vec<Vec<(f64, f64)>> = (0..n)
+    let parts: Vec<Vec<(Vec<f64>, Vec<f64>)>> = (0..n)
         .map(|i| {
             if !f.nz[i] {
                 return Vec::new();
             }
             let cov = &f.cov[i * p * p..(i + 1) * p * p];
-            cs.iter()
-                .map(|c| {
-                    let est: f64 = (0..p).map(|k| c[k] * f.beta[i + n * k]).sum();
-                    let var: f64 = (0..p).map(|r| c[r] * (0..p).map(|k| cov[r * p + k] * c[k]).sum::<f64>()).sum();
+            levels
+                .iter()
+                .map(|cs| {
+                    let est = cs.iter().map(|c| (0..p).map(|k| c[k] * f.beta[i + n * k]).sum()).collect();
+                    let var = cs.iter().flat_map(|c| cs.iter().map(move |d| (0..p).map(|r| c[r] * (0..p).map(|k| cov[r * p + k] * d[k]).sum::<f64>()).sum())).collect();
                     (est, var)
                 })
                 .collect()
         })
         .collect();
     let r = combine(&parts);
-    let lfc = r.iter().map(|x| x.0 / ln2).collect();
-    let se = r.iter().map(|x| x.1 / ln2).collect();
-    let stat = r.iter().map(|x| x.0 / x.1).collect();
-    finish(f, m, lfc, se, stat, 1, r.iter().map(|x| x.2).collect())
+    let lfc = r.iter().map(|x| x.est / ln2).collect();
+    let se = r.iter().map(|x| x.se / ln2).collect();
+    let stat = r.iter().map(|x| x.stat).collect();
+    let df = r.iter().map(|x| x.df).max().unwrap_or(1);
+    DesignTest { df2: r.iter().map(|x| x.df2).collect(), ..finish(f, m, lfc, se, stat, df, r.iter().map(|x| x.p).collect()) }
+}
+
+/// What `wald_meta` makes of a gene's levels: the effect and its standard error (natural log; NaN where there is none), the statistic,
+/// its numerator and denominator degrees of freedom and p
+#[derive(Clone, Copy, Debug)]
+pub struct Combined {
+    pub est: f64,
+    pub se: f64,
+    pub stat: f64,
+    pub df: usize,
+    pub df2: f64,
+    pub p: f64,
 }
 
 /// Wald test that the coefficients `cols` are all zero (chi-square with |cols| degrees of freedom).

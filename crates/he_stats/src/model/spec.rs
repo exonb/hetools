@@ -77,9 +77,11 @@ pub struct TestSpec {
     pub name: String,
     pub formula: Formula,
     pub kind: TestKind,
-    /// `random: <factor>` of a two-level test: the effect within every level of the factor (independent studies), tested as their
+    /// `random: <factor>`, for any test: the effect within every level of the factor (independent studies), tested as their
     /// random-effects mean (`model::meta`)
     pub random: Option<String>,
+    /// `hidden:` of the test, else the model's: hidden factors in its formula (`model::hidden`), 0 = off
+    pub hidden: usize,
 }
 
 /// What the `trend:` translation needs for the pipe-trend compatible tables [M-1f].
@@ -167,6 +169,11 @@ pub enum Set<'a> {
 impl ModelSpec {
     pub fn n(&self) -> usize {
         self.samples.len()
+    }
+
+    /// does any test take hidden factors
+    pub fn hidden(&self) -> bool {
+        self.tests.iter().any(|t| t.hidden > 0)
     }
 
     /// The model on the samples `keep` (positions in `samples`): factors keep the levels still present (in their order; the first
@@ -577,9 +584,19 @@ fn model_samples(groups: &[GroupAttr], only: &[String]) -> Vec<(String, usize)> 
     out
 }
 
+/// `hidden:` of a model block or of one of its tests: off, auto or a number; None when absent
+fn hidden_of(m: &Mapping) -> Result<Option<usize>> {
+    match get(m, "hidden").and_then(yaml_str).as_deref() {
+        None => Ok(None),
+        Some("false" | "off" | "no" | "none") => Ok(Some(0)),
+        Some("auto" | "true" | "on" | "yes") => Ok(Some(super::hidden::AUTO)),
+        Some(x) => x.parse().map(Some).map_err(|_| anyhow!("model: hidden is off, auto (on) or a number of factors, got '{}'", x)),
+    }
+}
+
 /// `model:` block. [M-1]
 /// Keys of the `model:` block; any other key is an error (a misspelt or retired key must not be ignored silently).
-pub const MODEL_KEYS: &[&str] = &["sample_table", "sample_id_col", "groups", "factors", "numeric", "formula", "tests", "order", "alpha"];
+pub const MODEL_KEYS: &[&str] = &["sample_table", "sample_id_col", "groups", "factors", "numeric", "formula", "tests", "order", "alpha", "hidden"];
 
 pub fn from_model_block(proj: &str, m: &Mapping, groups: &[GroupAttr], ctrl: &[String], base_dir: &Path) -> Result<ModelSpec> {
     for k in m.keys() {
@@ -669,6 +686,7 @@ pub fn from_model_block(proj: &str, m: &Mapping, groups: &[GroupAttr], ctrl: &[S
     };
     let ftxt = get(m, "formula").and_then(yaml_str).ok_or_else(|| anyhow!("model: formula is required"))?;
     let formula = parse_formula(&ftxt, &mut vars)?;
+    let hidden_all = hidden_of(m)?.unwrap_or(0);
     let mut tests = Vec::new();
     match get(m, "tests") {
         Some(Value::Sequence(ts)) => {
@@ -677,6 +695,8 @@ pub fn from_model_block(proj: &str, m: &Mapping, groups: &[GroupAttr], ctrl: &[S
                 let name = get(o, "name").and_then(yaml_str).ok_or_else(|| anyhow!("model.tests: name is required"))?;
                 // shorthands [M-1i]: formula = ~ covariates + <term>
                 let covs = str_list(get(o, "covariates"));
+                let random = get(o, "random").and_then(yaml_str);
+                let hidden = hidden_of(o)?.unwrap_or(hidden_all);
                 let short_formula = |term: &str, vars: &mut BTreeMap<String, Var>| -> Result<Formula> {
                     match get(o, "formula").and_then(yaml_str) {
                         Some(x) => parse_formula(&x, vars),
@@ -691,7 +711,7 @@ pub fn from_model_block(proj: &str, m: &Mapping, groups: &[GroupAttr], ctrl: &[S
                     let levels = ordered_levels(&vars, &f, order_var.as_deref())?;
                     let form = short_formula(&f, &mut vars)?;
                     for w in levels.windows(2) {
-                        tests.push(TestSpec { name: format!("{}_{}_v_{}", name, w[1], w[0]), formula: form.clone(), kind: TestKind::Contrast(f.clone(), w[1].clone(), w[0].clone()), random: None });
+                        tests.push(TestSpec { name: format!("{}_{}_v_{}", name, w[1], w[0]), formula: form.clone(), kind: TestKind::Contrast(f.clone(), w[1].clone(), w[0].clone()), random: random.clone(), hidden });
                     }
                     continue;
                 }
@@ -699,7 +719,7 @@ pub fn from_model_block(proj: &str, m: &Mapping, groups: &[GroupAttr], ctrl: &[S
                     let deg: usize = get(o, "degree").and_then(yaml_str).and_then(|d| d.parse().ok()).unwrap_or(2);
                     let form = short_formula(&format!("poly({},{})", x, deg), &mut vars)?;
                     for k in 1..=deg {
-                        tests.push(TestSpec { name: format!("{}_{}", name, k), formula: form.clone(), kind: TestKind::Drop(vec![format!("poly({},{}){}", x, deg, k)]), random: None });
+                        tests.push(TestSpec { name: format!("{}_{}", name, k), formula: form.clone(), kind: TestKind::Drop(vec![format!("poly({},{}){}", x, deg, k)]), random: random.clone(), hidden });
                     }
                     continue;
                 }
@@ -721,7 +741,7 @@ pub fn from_model_block(proj: &str, m: &Mapping, groups: &[GroupAttr], ctrl: &[S
                 } else {
                     bail!("model.tests.{}: give test, coef or contrast", name);
                 };
-                tests.push(TestSpec { name, formula: f, kind, random: get(o, "random").and_then(yaml_str) });
+                tests.push(TestSpec { name, formula: f, kind, random, hidden });
             }
         }
         _ => {
@@ -729,7 +749,7 @@ pub fn from_model_block(proj: &str, m: &Mapping, groups: &[GroupAttr], ctrl: &[S
             for t in &formula.terms {
                 let top = !formula.terms.iter().any(|u| u != t && t.0.iter().all(|x| u.0.contains(x)));
                 if top {
-                    tests.push(TestSpec { name: t.label().replace(':', "_x_"), formula: formula.clone(), kind: TestKind::Drop(vec![t.label()]), random: None });
+                    tests.push(TestSpec { name: t.label().replace(':', "_x_"), formula: formula.clone(), kind: TestKind::Drop(vec![t.label()]), random: None, hidden: hidden_all });
                 }
             }
         }
@@ -830,15 +850,18 @@ pub fn from_trend_block(proj: &str, t: &Mapping, groups: &[GroupAttr], base_dir:
         }
         parse_formula(&format!("~ {}", if parts.is_empty() { "1".into() } else { parts.join(" + ") }), vars)
     };
+    // `random: <covariate>`: the trend, the levels and the bend as random-effects means over its levels (studies)
+    let random = get(t, "random").and_then(yaml_str);
+    let hidden = hidden_of(t)?.unwrap_or(0);
     let lin = f("x", &mut vars)?;
-    let mut tests = vec![TestSpec { name: "trend".into(), formula: lin.clone(), kind: TestKind::Drop(vec!["x".into()]), random: None }];
-    tests.push(TestSpec { name: "lrt".into(), formula: f("group", &mut vars)?, kind: TestKind::Drop(vec!["group".into()]), random: None });
+    let mut tests = vec![TestSpec { name: "trend".into(), formula: lin.clone(), kind: TestKind::Drop(vec!["x".into()]), random: random.clone(), hidden }];
+    tests.push(TestSpec { name: "lrt".into(), formula: f("group", &mut vars)?, kind: TestKind::Drop(vec!["group".into()]), random: random.clone(), hidden });
     if lv.len() >= 3 {
-        tests.push(TestSpec { name: "curv".into(), formula: f("poly(x,2)", &mut vars)?, kind: TestKind::Drop(vec!["poly(x,2)2".into()]), random: None });
+        tests.push(TestSpec { name: "curv".into(), formula: f("poly(x,2)", &mut vars)?, kind: TestKind::Drop(vec!["poly(x,2)2".into()]), random: random.clone(), hidden });
     }
     let inter_cov = covs.first().filter(|c| matches!(vars.get(*c), Some(Var::Factor { levels, .. }) if levels.len() == 2)).cloned();
     if let Some(c) = &inter_cov {
-        tests.push(TestSpec { name: "inter".into(), formula: f(&format!("x + {}:x", c), &mut vars)?, kind: TestKind::Drop(vec![format!("{}:x", c)]), random: None });
+        tests.push(TestSpec { name: "inter".into(), formula: f(&format!("x + {}:x", c), &mut vars)?, kind: TestKind::Drop(vec![format!("{}:x", c)]), random: None, hidden });
     }
     let mut spec = ModelSpec {
         proj: proj.to_string(),
@@ -948,6 +971,9 @@ fn validate(s: &ModelSpec) -> Result<()> {
                     bail!("model test '{}': contrast of '{}' with an interaction involving it is ambiguous; use drop", t.name, f);
                 }
             }
+        }
+        if t.random.is_some() {
+            super::fit::plan(s, t)?;
         }
     }
     Ok(())

@@ -104,3 +104,46 @@ pub fn weighted_normal(x: &[f64], n: usize, p: usize, w: &[f64], z: &[f64], ridg
     }
     (a, b)
 }
+
+/// Eigenvalues (largest first) and unit eigenvectors of a symmetric n x n matrix (cyclic Jacobi rotations)
+pub fn eigen_sym(mut a: Vec<f64>, n: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let mut v = vec![0.0; n * n];
+    for i in 0..n {
+        v[i * n + i] = 1.0;
+    }
+    let size: f64 = a.iter().map(|x| x * x).sum();
+    for _ in 0..60 {
+        let off: f64 = (0..n * n).filter(|x| x / n != x % n).map(|x| a[x] * a[x]).sum();
+        if off <= 1e-18 * size {
+            break;
+        }
+        for p in 0..n {
+            for q in p + 1..n {
+                let g = a[p * n + q];
+                if g.abs() < 1e-300 {
+                    continue;
+                }
+                let h = (a[q * n + q] - a[p * n + p]) / (2.0 * g);
+                let t = if h >= 0.0 { 1.0 } else { -1.0 } / (h.abs() + (h * h + 1.0).sqrt());
+                let c = 1.0 / (t * t + 1.0).sqrt();
+                let s = t * c;
+                for k in 0..n {
+                    let (x, y) = (a[k * n + p], a[k * n + q]);
+                    (a[k * n + p], a[k * n + q]) = (c * x - s * y, s * x + c * y);
+                }
+                for k in 0..n {
+                    let (x, y) = (a[p * n + k], a[q * n + k]);
+                    (a[p * n + k], a[q * n + k]) = (c * x - s * y, s * x + c * y);
+                }
+                // the eigenvectors are the rows of v
+                for k in 0..n {
+                    let (x, y) = (v[p * n + k], v[q * n + k]);
+                    (v[p * n + k], v[q * n + k]) = (c * x - s * y, s * x + c * y);
+                }
+            }
+        }
+    }
+    let mut ix: Vec<usize> = (0..n).collect();
+    ix.sort_by(|&i, &j| a[j * n + j].total_cmp(&a[i * n + i]));
+    (ix.iter().map(|&i| a[i * n + i]).collect(), ix.iter().map(|&i| v[i * n..(i + 1) * n].to_vec()).collect())
+}

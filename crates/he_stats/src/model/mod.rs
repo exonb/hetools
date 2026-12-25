@@ -3,6 +3,7 @@ pub mod ash;
 pub mod dm;
 pub mod fit;
 pub mod glm;
+pub mod hidden;
 pub mod linalg;
 pub mod meta;
 pub mod perm;

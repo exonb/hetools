@@ -25,6 +25,9 @@ pub enum Effect {
     /// `random:` test of `factor` (level a minus b) within every level of `by`: the random-effects mean of the levels' differences
     /// (`meta`); the alt matrices are the cells (level k of `by`, a) and (k, b) in turn
     Meta { factor: String, a: usize, b: usize, by: String },
+    /// `random:` test of anything else (a slope, a curve, a factor of more levels, an interaction): the largest change of the PSI along
+    /// the random-effects mean of the tested columns, signed (`meta::Set::ends`)
+    MetaSet,
     /// coefficient only (polynomial terms, mixed sets)
     Coef,
 }
@@ -50,8 +53,8 @@ pub struct TestPlan {
     /// Levels effects of an ordered factor: level indices in dose order and their positions [M-4g]
     pub level_order: Vec<usize>,
     pub level_x: Vec<f64>,
-    /// `random:` tests: the Wald vector of the effect within every level of the random factor
-    pub meta: Vec<Vec<f64>>,
+    /// `random:` tests: what every level of the random factor estimates of the tested effects (empty without `random:`)
+    pub meta: super::meta::Set,
     /// a null labelling by sign flips (`perm::model_flips`): the sign of every sample's score; fitting with it is `flip_core`
     pub flip: Option<Vec<f64>>,
 }
@@ -217,13 +220,226 @@ pub fn plan(s: &ModelSpec, t: &TestSpec) -> Result<TestPlan> {
             }
         }
     }
-    Ok(TestPlan { spec: t.clone(), full, red, wald, use_wald, drop_cols, effect, alt, by_rows, levels, range, level_order, level_x, meta: Vec::new(), flip: None })
+    Ok(TestPlan { spec: t.clone(), full, red, wald, use_wald, drop_cols, effect, alt, by_rows, levels, range, level_order, level_x, meta: Default::default(), flip: None })
 }
 
-/// A `random: r` test (a contrast, or a two-level factor: level 2 minus the reference): the full model takes `r:factor`; per level k
+/// A `random: r` test. Two levels of a factor (a contrast, or a two-level factor) that every level of `r` holds: `meta_two`; anything
+/// else: `meta_any`.
+fn meta_plan(s: &ModelSpec, t: &TestSpec, r: &str) -> Result<TestPlan> {
+    let Some(Var::Factor { idx: ri, levels: rl }) = s.vars.get(r) else { bail!("model.tests.{}: random {r} is not a factor", t.name) };
+    let sides = match &t.kind {
+        TestKind::Contrast(f, a, b) => Some((f, a.clone(), b.clone())),
+        TestKind::Drop(d) if d.len() == 1 => match factor_levels(s, &d[0]).as_slice() {
+            [b, a] => Some((&d[0], a.clone(), b.clone())),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((f, a, b)) = &sides {
+        if let Some(Var::Factor { idx: fi, levels: lv }) = s.vars.get(*f) {
+            let whole = [a, b].iter().all(|x| (0..rl.len()).all(|k| (0..s.n()).any(|i| ri[i] == k && lv[fi[i]] == **x)));
+            if whole {
+                return meta_two(s, t, r);
+            }
+        }
+    }
+    meta_any(s, t, r)
+}
+
+/// The columns of `x` (each n long) independent of the ones before them, by modified Gram-Schmidt; `basis`: the orthonormal basis so
+/// far, extended
+pub(super) fn independent(cols: &[Vec<f64>], basis: &mut Vec<Vec<f64>>) -> Vec<bool> {
+    cols.iter()
+        .map(|c| {
+            let len = |v: &[f64]| v.iter().map(|a| a * a).sum::<f64>().sqrt();
+            let v = residual(c, basis);
+            let keep = len(&v) > 1e-7 * len(c).max(1e-12);
+            if keep {
+                let l = len(&v);
+                basis.push(v.iter().map(|a| a / l).collect());
+            }
+            keep
+        })
+        .collect()
+}
+
+/// `c` less its projection on the orthonormal `basis` (twice, for the rounding)
+pub(super) fn residual(c: &[f64], basis: &[Vec<f64>]) -> Vec<f64> {
+    let mut v = c.to_vec();
+    for _ in 0..2 {
+        for b in basis {
+            let d: f64 = v.iter().zip(b).map(|(a, b)| a * b).sum();
+            v.iter_mut().zip(b).for_each(|(a, b)| *a -= d * b);
+        }
+    }
+    v
+}
+
+/// The reduced row echelon form of the row space of the rows `m` (each q long): the combinations of the q effects they determine
+fn row_space(mut m: Vec<Vec<f64>>, q: usize) -> Vec<f64> {
+    let tol = 1e-6 * m.iter().flatten().fold(0.0f64, |a, x| a.max(x.abs()));
+    let mut row = 0;
+    for c in 0..q {
+        let Some(p) = (row..m.len()).max_by(|&a, &b| m[a][c].abs().total_cmp(&m[b][c].abs())).filter(|&p| m[p][c].abs() > tol) else { continue };
+        m.swap(row, p);
+        let d = m[row][c];
+        m[row].iter_mut().for_each(|x| *x /= d);
+        let top = m[row].clone();
+        for (_, r) in m.iter_mut().enumerate().filter(|(i, _)| *i != row) {
+            let f = r[c];
+            r.iter_mut().zip(&top).for_each(|(x, t)| *x -= f * t);
+        }
+        row += 1;
+        if row == m.len() {
+            break;
+        }
+    }
+    m.truncate(row);
+    m.concat()
+}
+
+/// A `random: r` test of any terms. The full model gives every term that holds a tested variable its own coefficients in each level
+/// of `r` (the tested ones, and the untested ones they rest on: the slope under a bend), next to the terms that do not; what a level
+/// then determines of the tested columns, given everything else, is its part (`meta::Level`). A level with two ages has no part in a
+/// bend, one without a factor's third level none in that level. The null model is the full one without the tested columns.
+fn meta_any(s: &ModelSpec, t: &TestSpec, r: &str) -> Result<TestPlan> {
+    let Some(Var::Factor { idx: ri, levels: rl }) = s.vars.get(r) else { bail!("model.tests.{}: random {r} is not a factor", t.name) };
+    let d = s.matrix(&t.formula, None)?;
+    let n = d.n;
+    // the tested columns (n x q)
+    let col = |c: usize| -> Vec<f64> { (0..n).map(|i| d.x[i * d.p + c]).collect() };
+    let terms: Vec<String> = match &t.kind {
+        TestKind::Drop(v) => v.clone(),
+        TestKind::Coef(c) => vec![c.clone()],
+        TestKind::Contrast(f, ..) => vec![f.clone()],
+    };
+    let base = |v: &str| match s.vars.get(v) {
+        Some(Var::Poly { base, .. }) => base.clone(),
+        _ => v.to_string(),
+    };
+    let vars: Vec<String> = terms.iter().flat_map(|x| x.split(':')).map(base).collect();
+    if vars.iter().any(|v| v == r) {
+        bail!("model.tests.{}: random {r} is one of the tested variables", t.name);
+    }
+    if !t.formula.terms.iter().any(|x| x.0.len() == 1 && x.0[0] == r) {
+        bail!("model.tests.{}: random {r} must be a term of the formula (every level its own mean)", t.name);
+    }
+    let tested: Vec<usize> = terms.iter().flat_map(|x| d.cols_of(x).cloned().unwrap_or_default()).collect();
+    let mut c: Vec<Vec<f64>> = tested.iter().map(|&k| col(k)).collect();
+    let mut own: Vec<(String, Vec<f64>)> = Vec::new();
+    if let TestKind::Contrast(f, a, b) = &t.kind {
+        // level a against b: every other level of the factor keeps its own mean
+        let lv = factor_levels(s, f);
+        let Some(Var::Factor { idx, .. }) = s.vars.get(f) else { bail!("model.tests.{}: {f} is not a factor", t.name) };
+        let of = |l: &String| -> Vec<f64> { idx.iter().map(|&i| if lv[i] == *l { 1.0 } else { 0.0 }).collect() };
+        c = vec![of(a)];
+        own.extend(lv.iter().filter(|l| *l != a && *l != b).map(|l| (format!("{f}{l}"), of(l))));
+    }
+    let q = c.len();
+    // one effect in the unit of its whole range over the samples
+    if q == 1 {
+        let (lo, hi) = c[0].iter().fold((f64::MAX, f64::MIN), |a, &x| (a.0.min(x), a.1.max(x)));
+        let w = hi - lo;
+        c[0].iter_mut().for_each(|x| *x /= w);
+    }
+    let inside = |v: &[f64], k: usize| -> Vec<f64> { (0..n).map(|i| if ri[i] == k { v[i] } else { 0.0 }).collect() };
+    let mut names = vec!["(Intercept)".to_string()];
+    let mut nuis = vec![vec![1.0; n]];
+    for x in &t.formula.terms {
+        let l = x.label();
+        let holds = x.0.iter().any(|v| vars.contains(&base(v)));
+        let kept: Vec<usize> = d.cols_of(&l).cloned().unwrap_or_default().into_iter().filter(|k| !tested.contains(k)).collect();
+        if !holds {
+            kept.iter().for_each(|&k| {
+                names.push(d.cols[k].clone());
+                nuis.push(col(k));
+            });
+        } else if !x.0.iter().any(|v| v == r) {
+            // (a term that already crosses the tested ones with `r` is what the levels' own coefficients are)
+            kept.iter().for_each(|&k| own.push((d.cols[k].clone(), col(k))));
+        }
+    }
+    for (k, l) in rl.iter().enumerate() {
+        for (nm, v) in &own {
+            names.push(format!("{r}{l}:{nm}"));
+            nuis.push(inside(v, k));
+        }
+    }
+    let mut basis = Vec::new();
+    let keep = independent(&nuis, &mut basis);
+    let mut cols: Vec<Vec<f64>> = nuis.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| c).collect();
+    let mut names: Vec<String> = names.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| c).collect();
+    let p0 = cols.len();
+    // per level: the tested columns inside it, given the untested ones and the other levels'
+    let parts: Vec<Vec<Vec<f64>>> = (0..rl.len()).map(|k| c.iter().map(|v| inside(v, k)).collect()).collect();
+    let mut levels: Vec<(String, Vec<f64>, usize)> = Vec::new();
+    for (k, l) in rl.iter().enumerate() {
+        let mut b = basis.clone();
+        for (j, p) in parts.iter().enumerate() {
+            if j != k {
+                independent(p, &mut b);
+            }
+        }
+        let res: Vec<Vec<f64>> = parts[k].iter().map(|v| residual(v, &b)).collect();
+        // a column that is nothing but rounding next to what it was
+        let len = |v: &[f64]| v.iter().map(|a| a * a).sum::<f64>().sqrt();
+        let res: Vec<Vec<f64>> = res.into_iter().zip(&parts[k]).map(|(v, o)| if len(&v) > 1e-6 * len(o).max(1e-12) { v } else { vec![0.0; n] }).collect();
+        let lk = row_space((0..n).filter(|&i| ri[i] == k).map(|i| res.iter().map(|v| v[i]).collect()).collect(), q);
+        let m = lk.len() / q;
+        if m == 0 {
+            continue;
+        }
+        // the design column of combination g_a = l_a b: C L'(L L')^-1
+        let llt: Vec<f64> = (0..m * m).map(|x| (0..q).map(|j| lk[x / m * q + j] * lk[x % m * q + j]).sum()).collect();
+        let li = super::linalg::cholesky(&llt, m).map(|l| super::linalg::chol_inv(&l, m)).ok_or_else(|| anyhow::anyhow!("model.tests.{}: {r} {l}: singular", t.name))?;
+        for a in 0..m {
+            let g: Vec<f64> = (0..q).map(|j| (0..m).map(|b| lk[b * q + j] * li[b * m + a]).sum()).collect();
+            cols.push((0..n).map(|i| (0..q).map(|j| parts[k][j][i] * g[j]).sum()).collect());
+            names.push(format!("{r}{l}:effect{}", a + 1));
+        }
+        levels.push((l.clone(), lk, m));
+    }
+    let total: usize = levels.iter().map(|x| x.2).sum();
+    if levels.len() < 2 || total <= q {
+        bail!("model.tests.{}: random {r}: {} of its {} levels can estimate the effect; at least two are needed", t.name, levels.len(), rl.len());
+    }
+    if row_space(levels.iter().flat_map(|x| x.1.chunks(q).map(|v| v.to_vec())).collect(), q).len() < q * q {
+        bail!("model.tests.{}: random {r}: its levels together do not determine the tested effect", t.name);
+    }
+    let p = cols.len();
+    let x: Vec<f64> = (0..n * p).map(|i| cols[i % p][i / p]).collect();
+    let rk = super::linalg::rank(&x, n, p);
+    if rk < p || n <= p {
+        bail!("model.tests.{}: random {r}: too few samples ({n}) for its {p} coefficients (rank {rk})", t.name);
+    }
+    let full = Dm { n, p, x, cols: names, term_cols: Vec::new() };
+    let drop_cols: Vec<usize> = (p0..p).collect();
+    let mut at = p0;
+    let levels: Vec<super::meta::Level> = levels
+        .into_iter()
+        .map(|(name, l, m)| {
+            let cs = (at..at + m).map(|k| (0..p).map(|j| (j == k) as u8 as f64).collect()).collect();
+            at += m;
+            super::meta::Level { name, cs, l }
+        })
+        .collect();
+    // tau² alike for every difference of two levels of a factor; independent for other columns
+    let factor = terms.len() == 1 && matches!(s.vars.get(&terms[0]), Some(Var::Factor { .. }));
+    let t0 = (0..q * q).map(|x| if x / q == x % q { 1.0 } else if factor { 0.5 } else { 0.0 }).collect();
+    let mean: Vec<f64> = c.iter().map(|v| v.iter().sum::<f64>() / n as f64).collect();
+    let mut curve: Vec<Vec<f64>> = (0..n).map(|i| c.iter().zip(&mean).map(|(v, m)| v[i] - m).collect()).collect();
+    curve.sort_by(|a, b| a.iter().zip(b).map(|(x, y)| x.total_cmp(y)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal));
+    curve.dedup();
+    let signed = vars.iter().any(|v| matches!(s.vars.get(v), Some(Var::Num { .. })));
+    let meta = super::meta::Set { q, levels, t0, curve: curve.concat(), signed };
+    let wald = (q == 1).then(|| (0..p).map(|j| meta.levels.iter().map(|l| l.cs[0][j]).sum::<f64>() / meta.levels.len() as f64).collect());
+    Ok(TestPlan { spec: t.clone(), red: full.drop_cols(&drop_cols), full, wald, use_wald: q == 1, drop_cols, effect: Effect::MetaSet, alt: Vec::new(), by_rows: Vec::new(), levels: Vec::new(), range: f64::NAN, level_order: Vec::new(), level_x: Vec::new(), meta, flip: None })
+}
+
+/// Two levels of a factor within every level of `r` (a contrast, or a two-level factor: level 2 minus the reference): the full model takes `r:factor`; per level k
 /// of `r` the Wald vector of the effect inside it (the design row of the cell (k, a) minus that of (k, b)) and the two cells as alt
 /// matrices. Every level of `r` must hold both sides.
-fn meta_plan(s: &ModelSpec, t: &TestSpec, r: &str) -> Result<TestPlan> {
+fn meta_two(s: &ModelSpec, t: &TestSpec, r: &str) -> Result<TestPlan> {
     let (f, a, b) = match &t.kind {
         TestKind::Contrast(f, a, b) => {
             let lv = factor_levels(s, f);
@@ -254,16 +470,19 @@ fn meta_plan(s: &ModelSpec, t: &TestSpec, r: &str) -> Result<TestPlan> {
         }
         let ca = s.matrix(&formula, Some(Set::Cell(r, k, &f, a)))?;
         let cb = s.matrix(&formula, Some(Set::Cell(r, k, &f, b)))?;
-        meta.push(ca.row(0).iter().zip(cb.row(0)).map(|(x, y)| x - y).collect::<Vec<f64>>());
+        meta.push(super::meta::Level { name: name.clone(), cs: vec![ca.row(0).iter().zip(cb.row(0)).map(|(x, y)| x - y).collect()], l: vec![1.0] });
         levels.push(format!("{name}.{}", lv[a]));
         levels.push(format!("{name}.{}", lv[b]));
         alt.push(ca);
         alt.push(cb);
     }
     let k = meta.len() as f64;
-    let wald = Some((0..full.p).map(|j| meta.iter().map(|c| c[j]).sum::<f64>() / k).collect());
+    let wald = Some((0..full.p).map(|j| meta.iter().map(|l| l.cs[0][j]).sum::<f64>() / k).collect::<Vec<f64>>());
     let spec = TestSpec { formula, ..t.clone() };
-    Ok(TestPlan { spec, red: full.clone(), full, wald, use_wald: true, drop_cols: Vec::new(), effect: Effect::Meta { factor: f, a, b, by: r.to_string() }, alt, by_rows: Vec::new(), levels, range: f64::NAN, level_order: Vec::new(), level_x: Vec::new(), meta, flip: None })
+    let tested: Vec<usize> = wald.iter().flatten().enumerate().filter(|(_, w)| **w != 0.0).map(|(j, _)| j).collect();
+    let red = full.drop_cols(&tested);
+    let meta = super::meta::Set { q: 1, levels: meta, t0: vec![1.0], curve: Vec::new(), signed: true };
+    Ok(TestPlan { spec, red, full, wald, use_wald: true, drop_cols: Vec::new(), effect: Effect::Meta { factor: f, a, b, by: r.to_string() }, alt, by_rows: Vec::new(), levels, range: f64::NAN, level_order: Vec::new(), level_x: Vec::new(), meta, flip: None })
 }
 
 fn mean_rows(v: &[f64], rows: Option<&[usize]>) -> f64 {
@@ -306,6 +525,11 @@ fn effects<F: Fn(&Dm) -> Vec<f64>>(tp: &TestPlan, pred: F) -> (f64, Vec<f64>) {
             let m: Vec<f64> = tp.alt.iter().map(|d| mean_rows(&pred(d), None)).collect();
             let k = (m.len() / 2).max(1);
             ((0..m.len() / 2).map(|i| m[2 * i] - m[2 * i + 1]).sum::<f64>() / k as f64, m)
+        }
+        Effect::MetaSet => {
+            // the mean linear predictor of the samples: the effect's curve is laid about it (`meta_out`)
+            let eta: Vec<f64> = pred(&tp.full).iter().map(|p| { let p = p.clamp(1e-9, 1.0 - 1e-9); (p / (1.0 - p)).ln() }).collect();
+            (f64::NAN, vec![mean_rows(&eta, None)])
         }
         Effect::Interaction { na, nb, .. } => {
             let m: Vec<f64> = tp.alt.iter().map(|d| mean_rows(&pred(d), None)).collect();
@@ -388,8 +612,8 @@ pub struct BinRaw {
     pub rho_mom: f64,
     /// Pearson residuals of the full fit per sample (quasi-likelihood path; NaN without reads)
     pub resid: Vec<f64>,
-    /// `random:` tests: (estimate, unscaled variance) of the effect within every level
-    pub meta: Vec<(f64, f64)>,
+    /// `random:` tests: the estimates and their unscaled covariance within every level
+    pub meta: Vec<super::meta::Part>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -444,6 +668,34 @@ fn wald_parts(f: &Fit, c: &[f64], p: usize) -> (f64, f64) {
     (est, v)
 }
 
+/// The parts of a `random:` test in a fit: per level its combinations of the coefficients and their covariance
+fn meta_parts(tp: &TestPlan, beta: &[f64], cov: &[f64]) -> Vec<super::meta::Part> {
+    let p = tp.full.p;
+    tp.meta
+        .levels
+        .iter()
+        .map(|l| {
+            let e = l.cs.iter().map(|c| c.iter().zip(beta).map(|(a, b)| a * b).sum()).collect();
+            let v = l
+                .cs
+                .iter()
+                .flat_map(|c| {
+                    l.cs.iter().map(move |d| {
+                        let mut v = 0.0;
+                        for i in 0..p {
+                            for j in 0..p {
+                                v += c[i] * cov[i * p + j] * d[j];
+                            }
+                        }
+                        v
+                    })
+                })
+                .collect();
+            (e, v)
+        })
+        .collect()
+}
+
 /// Multi-df Wald statistic `β_Sᵀ (V_SS)⁻¹ β_S` on the unscaled covariance of the full fit. [M-3c2]
 fn wald_set(f: &glm::Fit, s: &[usize], p: usize) -> f64 {
     let q = s.len();
@@ -495,7 +747,7 @@ fn bin_raw_w(u: &BinUnit, tp: &TestPlan, rho: f64, bb: bool, drop_wald: bool, pw
     let (effect, per) = effects(tp, |d| glm::fitted_psi(d, &f1.beta));
     let lmean = (m.iter().sum::<f64>() / m.len() as f64).max(1e-3).ln();
     let resid = if bb { Vec::new() } else { glm::pearson_resid(&yv, &m, u.off, &tp.full, rho, &f1.beta) };
-    BinRaw { ok: true, dd, ddf: (tp.full.p - tp.red.p) as f64, phi: f1.pearson / f1.df, df: f1.df, est, var_unscaled: v, effect, per, lrho: f64::NAN, lmean, lr, rho_mom: f1.rho_mom, resid, meta: tp.meta.iter().map(|c| wald_parts(&f1, c, tp.full.p)).collect() }
+    BinRaw { ok: true, dd, ddf: (tp.full.p - tp.red.p) as f64, phi: f1.pearson / f1.df, df: f1.df, est, var_unscaled: v, effect, per, lrho: f64::NAN, lmean, lr, rho_mom: f1.rho_mom, resid, meta: meta_parts(tp, &f1.beta, &f1.cov) }
 }
 
 /// Quasi-likelihood path: raw fits, then F / t tests with the moderated dispersion. [M-3a..e]
@@ -699,7 +951,7 @@ fn ql_core_rho(units: &[BinUnit], tp: &TestPlan, trend: bool, bbql: bool, drop_w
         }
     }
     if !tp.meta.is_empty() {
-        meta_out(&mut out, &raw, &post);
+        meta_out(tp, &mut out, &raw, &post);
     }
     fill_padj(&mut out);
     TestResult { name: tp.spec.name.clone(), out, d0, s0 }
@@ -749,10 +1001,12 @@ fn flip_core(units: &[BinUnit], tp: &TestPlan, eps: &[f64], trend: bool, bbql: b
     }).collect();
     let (post, d0, s0) = moderated(&raw, trend, moderate, None, 1.0);
     let q = tested.len();
-    let mut out: Vec<TestOut> = he_par::map_range(units.len(), |i| {
-        let (Some(f), r) = (&fits[i], &raw[i]) else { return TestOut { p: f64::NAN, ..Default::default() } };
+    let meta = !tp.meta.is_empty();
+    let none = || (TestOut { p: f64::NAN, ..Default::default() }, BinRaw::default());
+    let res: Vec<(TestOut, BinRaw)> = he_par::map_range(units.len(), |i| {
+        let (Some(f), r) = (&fits[i], &raw[i]) else { return none() };
         if !r.ok || !post[i].is_finite() || r.df <= 0.0 {
-            return TestOut { p: f64::NAN, ..Default::default() };
+            return none();
         }
         let (y, m) = data(&units[i]);
         let n = m.len();
@@ -774,7 +1028,7 @@ fn flip_core(units: &[BinUnit], tp: &TestPlan, eps: &[f64], trend: bool, bbql: b
             a
         };
         let inv = |a: &[f64], p: usize| super::linalg::cholesky(a, p).map(|l| super::linalg::chol_inv(&l, p));
-        let (Some(a0i), Some(ai)) = (inv(&xtwx(red), red.p), inv(&xtwx(full), full.p)) else { return TestOut { p: f64::NAN, ..Default::default() } };
+        let (Some(a0i), Some(ai)) = (inv(&xtwx(red), red.p), inv(&xtwx(full), full.p)) else { return none() };
         let quad = |ainv: &[f64], x: &[f64], p: usize| (0..p).map(|r| x[r] * (0..p).map(|c| ainv[r * p + c] * x[c]).sum::<f64>()).sum::<f64>();
         // the flipped, leverage-scaled scores, one Newton step on the full model
         let g: Vec<f64> = (0..full.p)
@@ -787,6 +1041,11 @@ fn flip_core(units: &[BinUnit], tp: &TestPlan, eps: &[f64], trend: bool, bbql: b
         let df2 = r.df + d0;
         let (effect, per) = effects(tp, |d| glm::fitted_psi(d, &b));
         let (est, var) = tp.wald.as_ref().map_or((f64::NAN, f64::NAN), |c| (c.iter().zip(&b).map(|(x, y)| x * y).sum::<f64>(), quad(&ai, c, full.p)));
+        if meta {
+            // the parts of the flipped coefficients; their mean below (`meta_out`)
+            let o = TestOut { effect, per: per.clone(), disp: r.phi, disp_post: post[i], disp_ratio: f64::NAN, padj: f64::NAN, ..Default::default() };
+            return (o, BinRaw { ok: true, per, meta: meta_parts(tp, &b, &ai), ..Default::default() });
+        }
         let se = (post[i] * var).sqrt();
         let (stat, df1, p) = if q == 1 && est.is_finite() {
             let t = est / se;
@@ -803,8 +1062,12 @@ fn flip_core(units: &[BinUnit], tp: &TestPlan, eps: &[f64], trend: bool, bbql: b
                 None => (f64::NAN, q as f64, f64::NAN),
             }
         };
-        TestOut { est, se, effect, per, stat, df1, df2, p, padj: f64::NAN, disp: r.phi, disp_post: post[i], disp_ratio: f64::NAN }
+        (TestOut { est, se, effect, per, stat, df1, df2, p, padj: f64::NAN, disp: r.phi, disp_post: post[i], disp_ratio: f64::NAN }, BinRaw::default())
     });
+    let (mut out, parts): (Vec<TestOut>, Vec<BinRaw>) = res.into_iter().unzip();
+    if meta {
+        meta_out(tp, &mut out, &parts, &post);
+    }
     fill_padj(&mut out);
     TestResult { name: tp.spec.name.clone(), out, d0, s0 }
 }
@@ -814,7 +1077,7 @@ fn flip_core(units: &[BinUnit], tp: &TestPlan, eps: &[f64], trend: bool, bbql: b
 /// and the lowest fitted level or cell; NaN otherwise.
 pub fn sides(tp: &TestPlan, per: &[f64]) -> (f64, f64) {
     match &tp.effect {
-        Effect::Contrast { .. } | Effect::Meta { .. } if per.len() == 2 => (per[0], per[1]),
+        Effect::Contrast { .. } | Effect::Meta { .. } | Effect::MetaSet if per.len() == 2 => (per[0], per[1]),
         Effect::Levels { .. } if per.len() == 2 => (per[1], per[0]),
         Effect::Levels { .. } | Effect::Interaction { .. } if per.len() > 2 => {
             let f = per.iter().copied().filter(|x| x.is_finite());
@@ -824,19 +1087,27 @@ pub fn sides(tp: &TestPlan, per: &[f64]) -> (f64, f64) {
     }
 }
 
-/// `random:` tests: per unit the levels' effects at the moderated dispersion -> their random-effects mean (`meta::combine`); the fitted
-/// sides (`per`: a, b) are the levels' cells under the same weights.
-fn meta_out(out: &mut [TestOut], raw: &[BinRaw], post: &[f64]) {
-    let parts: Vec<Vec<(f64, f64)>> = raw.iter().zip(post).map(|(r, &p)| if r.ok && p.is_finite() { r.meta.iter().map(|&(e, v)| (e, v * p)).collect() } else { Vec::new() }).collect();
-    let (m, _) = super::meta::combine(&parts);
+/// `random:` tests: per unit the levels' effects at the moderated dispersion -> their random-effects mean (`meta::combine_set`). The
+/// fitted sides (`per`: a, b): two levels of a factor, the levels' cells under the same weights; else the ends of the mean effect's
+/// curve about the unit's mean PSI (`meta::Set::ends`).
+fn meta_out(tp: &TestPlan, out: &mut [TestOut], raw: &[BinRaw], post: &[f64]) {
+    let parts: Vec<Vec<super::meta::Part>> = raw.iter().zip(post).map(|(r, &p)| if r.ok && p.is_finite() { r.meta.iter().map(|(e, v)| (e.clone(), v.iter().map(|v| v * p).collect())).collect() } else { Vec::new() }).collect();
+    let (m, _) = super::meta::combine_set(&tp.meta, &parts);
     for ((o, r), m) in out.iter_mut().zip(raw).zip(m) {
-        if !m.mu.is_finite() {
+        if m.beta.is_empty() {
             o.p = f64::NAN;
             continue;
         }
-        let side = |off: usize| m.w.iter().enumerate().map(|(k, w)| if *w > 0.0 { w * r.per[2 * k + off] } else { 0.0 }).sum::<f64>();
-        let (a, b) = (side(0), side(1));
-        (o.est, o.se, o.stat, o.df1, o.df2, o.p, o.effect, o.per) = (m.mu, m.se, m.mu / m.se, 1.0, m.df, m.p, a - b, vec![a, b]);
+        let (a, b) = if let Effect::MetaSet = tp.effect {
+            let (hi, lo) = tp.meta.ends(&m.beta);
+            let psi = |d: f64| 1.0 / (1.0 + (-(r.per[0] + d)).exp());
+            (psi(hi), psi(lo))
+        } else {
+            let side = |off: usize| m.w.iter().enumerate().map(|(k, w)| if *w > 0.0 { w * r.per[2 * k + off] } else { 0.0 }).sum::<f64>();
+            (side(0), side(1))
+        };
+        let est = if tp.meta.q == 1 { m.beta[0] } else { f64::NAN };
+        (o.est, o.se, o.stat, o.df1, o.df2, o.p, o.effect, o.per) = (est, m.se, m.stat, m.df1, m.df2, m.p, a - b, vec![a, b]);
     }
 }
 
@@ -1131,7 +1402,7 @@ pub fn two_group_plan(n_exp: usize, n_ctrl: usize) -> Result<TestPlan> {
     let formula = super::spec::parse_formula("~ group", &mut vars)?;
     let samples: Vec<String> = (0..n_exp + n_ctrl).map(|i| format!("s{}", i)).collect();
     let sample_group: Vec<String> = (0..n_exp).map(|_| exp.clone()).chain((0..n_ctrl).map(|_| ctrl.clone())).collect();
-    let t = TestSpec { name: "arbiter".into(), formula: formula.clone(), kind: TestKind::Contrast("group".into(), exp.clone(), ctrl.clone()), random: None };
+    let t = TestSpec { name: "arbiter".into(), formula: formula.clone(), kind: TestKind::Contrast("group".into(), exp.clone(), ctrl.clone()), random: None, hidden: 0 };
     let spec = ModelSpec {
         proj: "arbiter".into(),
         samples,

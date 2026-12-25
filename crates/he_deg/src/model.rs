@@ -10,6 +10,8 @@
 //!   slope_range   the change over the whole range of the numeric variable (fitted at its maximum minus at its minimum)
 //!   slope_diff    that change in the last level of the interacting factor minus in its reference level
 //!   levels        two levels: the second minus the reference; levels_range: more levels, the largest minus the smallest level mean
+//!   random        `random:` tests: the random-effects mean over the levels of the random factor, as the change over the whole range of
+//!                 the tested variables (a bend: + a U, - an inverted U)
 //!   interaction   the difference of differences of the fitted cell means of largest size (2 x 2: the only one)
 //!   group_range   a test without a single effect (a polynomial component, a set of terms): the largest minus the smallest fitted
 //!                 log2 mean of the design groups (unsigned)
@@ -74,7 +76,7 @@ enum Eff {
     Range(&'static str, Vec<Vec<f64>>),
     /// interaction: cell combinations (row-major na x nb)
     Inter(Vec<Vec<f64>>, usize, usize),
-    /// `random:` test: the random-effects mean of the test itself
+    /// `random:` test: the random-effects mean of the test itself (its change along the tested variables)
     Meta,
 }
 
@@ -90,7 +92,7 @@ fn effect_of(spec: &ModelSpec, tp: &mfit::TestPlan) -> Eff {
         Effect::Levels { .. } if tp.alt.len() == 2 => Eff::Linear("levels", sub(&mean_row(&tp.alt[1], None), &mean_row(&tp.alt[0], None))),
         Effect::Levels { .. } => Eff::Range("levels_range", tp.alt.iter().map(|d| mean_row(d, None)).collect()),
         Effect::Interaction { na, nb, .. } => Eff::Inter(tp.alt.iter().map(|d| mean_row(d, None)).collect(), *na, *nb),
-        Effect::Meta { .. } => Eff::Meta,
+        Effect::Meta { .. } | Effect::MetaSet => Eff::Meta,
         Effect::Coef => {
             let rows: Vec<Vec<usize>> = spec.groups.iter().map(|g| (0..spec.n()).filter(|&i| &spec.sample_group[i] == g).collect()).collect();
             Eff::Range("group_range", rows.iter().filter(|r| !r.is_empty()).map(|r| mean_row(&tp.full, Some(r))).collect())
@@ -116,7 +118,13 @@ fn test_of(ts: &TestSpec, tp: &mfit::TestPlan, f: &DesignFit, m: usize) -> desig
 
 /// A `random:` test of a fit: the levels' effects -> their random-effects mean
 fn meta_test(tp: &mfit::TestPlan, f: &DesignFit, m: usize) -> design::DesignTest {
-    design::wald_meta(f, m, &tp.meta, &|u| meta::combine(u).0.into_iter().map(|x| (x.mu, x.se, x.p)).collect())
+    meta_wald(&tp.meta, f, m)
+}
+
+/// The random-effects test of a fit over the levels of `set` (deg's and the grid's)
+pub fn meta_wald(set: &meta::Set, f: &DesignFit, m: usize) -> design::DesignTest {
+    let levels: Vec<&[Vec<f64>]> = set.levels.iter().map(|l| l.cs.as_slice()).collect();
+    design::wald_meta(f, m, &levels, &|u| meta::combine_set(set, u).0.iter().map(|x| design::Combined { est: x.change(set), se: x.se, stat: x.stat, df: set.q, df2: x.df2, p: x.p }).collect())
 }
 
 /// The null tests of a model test: its permutations within strata, each fitted and tested as the real labels -> TREAT units, and the
@@ -136,7 +144,7 @@ fn model_nulls(spec: &ModelSpec, ts: &TestSpec, tp: &mfit::TestPlan, mc: &ModelC
         let x = col_major(&tp.full);
         let units = he_fdr::window(&flips, he_fdr::side(), |e| {
             let t = test_of(ts, tp, &design::flip(&f0, &d0, &keep, &x, tp.full.p, e), m);
-            let (pt, qt) = post::treat(&t.lfc, &t.se, &t.pvalue, &t.padj, cfg.treat);
+            let (pt, qt) = post::treat(&t.lfc, &t.se, &t.df2, &t.pvalue, &t.padj, cfg.treat);
             post::units(&pt, &qt, &t.lfc)
         });
         return Ok(Some((units, he_fdr::Curve { n_perm: flips.len(), n_available, balanced: true, ..Default::default() })));
@@ -150,7 +158,7 @@ fn model_nulls(spec: &ModelSpec, ts: &TestSpec, tp: &mfit::TestPlan, mc: &ModelC
         let tq = perm::permuted_plan(spec, ts, tp, &tested, pm)?;
         let d = DesignData { counts: mc.counts.clone(), n, m, x: col_major(&tq.full), p: tq.full.p, avg_len: mc.avg_len.clone(), norm_factors: None };
         let t = test_of(ts, &tq, &design::fit_design(&d, threads)?, m);
-        let (pt, qt) = post::treat(&t.lfc, &t.se, &t.pvalue, &t.padj, cfg.treat);
+        let (pt, qt) = post::treat(&t.lfc, &t.se, &t.df2, &t.pvalue, &t.padj, cfg.treat);
         Ok(post::units(&pt, &qt, &t.lfc))
     })
     .into_iter()
@@ -158,8 +166,23 @@ fn model_nulls(spec: &ModelSpec, ts: &TestSpec, tp: &mfit::TestPlan, mc: &ModelC
     Ok(Some((units, he_fdr::Curve { n_perm: perms.len(), n_available, balanced, splits: perms, ..Default::default() })))
 }
 
+/// The genes as the hidden factors read them: log2 counts per million (the well expressed ones: 10 reads a sample on average)
+fn hidden_scale(spec: &ModelSpec, mc: &ModelCounts) -> Vec<f64> {
+    if !spec.hidden() {
+        return Vec::new();
+    }
+    let (n, m) = (mc.keep.len(), spec.n());
+    let lib: Vec<f64> = (0..m).map(|j| mc.counts[j * n..(j + 1) * n].iter().sum::<f64>().max(1.0) / 1e6).collect();
+    (0..n).filter(|i| (0..m).map(|j| mc.counts[i + n * j]).sum::<f64>() >= 10.0 * m as f64).flat_map(|i| (0..m).map(|j| ((mc.counts[i + n * j] + 0.5) / lib[j]).log2()).collect::<Vec<_>>()).collect()
+}
+
 /// Every test of the model block -> `model/<test>.csv` of `dest`. A fit is dropped once no later test uses its formula.
 pub fn run(spec: &ModelSpec, mc: &ModelCounts, dest: &impl Dest, cfg: &Cfg, threads: usize, say: &dyn Fn(&str)) -> Result<()> {
+    let (spec, note) = he_stats::model::hidden::add(spec, &hidden_scale(spec, mc), "gene expression")?;
+    let spec = &spec;
+    if let Some(n) = note {
+        say(&n);
+    }
     let m = spec.n();
     let n = mc.keep.len();
     let plans: Vec<Option<mfit::TestPlan>> = spec
@@ -196,7 +219,7 @@ pub fn run(spec: &ModelSpec, mc: &ModelCounts, dest: &impl Dest, cfg: &Cfg, thre
         let f = &fits[key];
         let p = tp.full.p;
         let t = test_of(ts, tp, f, m);
-        let (pt, qt) = post::treat(&t.lfc, &t.se, &t.pvalue, &t.padj, cfg.treat);
+        let (pt, qt) = post::treat(&t.lfc, &t.se, &t.df2, &t.pvalue, &t.padj, cfg.treat);
         let null = if cfg.perm > 0 && perm::null_kind(spec, ts) == perm::NullKind::Empirical { post::Null::Empirical } else { model_nulls(spec, ts, tp, mc, cfg, threads)?.into() };
         let (po, note) = post::post(&ts.name, &t.lfc, &t.se, pt, qt, cfg.treat, null, &spec.samples, dest, "model/fdr_curve")?;
         let eff = effect_of(spec, tp);

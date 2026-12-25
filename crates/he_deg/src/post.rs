@@ -28,16 +28,17 @@ pub const CALL_LFDR: f64 = 0.1;
 /// TREAT BH at which a gene is called when there are no permutations
 pub const CALL_PADJ: f64 = 0.05;
 
-/// The TREAT p of the genes the point test has a p for (normal Wald; `fold` <= 1 leaves the point-null p), and their BH over the
+/// The TREAT p of the genes the point test has a p for (Wald on `df2` denominator degrees of freedom per gene,
+/// empty = the normal; `fold` <= 1 leaves the point-null p), and their BH over the
 /// genes the point test adjusted (its independent filter and Cook's flag).
-pub fn treat(lfc: &[f64], se: &[f64], p: &[f64], padj: &[f64], fold: f64) -> (Vec<f64>, Vec<f64>) {
+pub fn treat(lfc: &[f64], se: &[f64], df2: &[f64], p: &[f64], padj: &[f64], fold: f64) -> (Vec<f64>, Vec<f64>) {
     let tau = if fold > 1.0 { fold.log2() } else { 0.0 };
     let pt: Vec<f64> = (0..p.len())
         .map(|i| {
             if !p[i].is_finite() || tau <= 0.0 || !se[i].is_finite() {
                 return p[i];
             }
-            let o = he_stats::model::fit::TestOut { est: lfc[i], se: se[i], df2: f64::INFINITY, ..Default::default() };
+            let o = he_stats::model::fit::TestOut { est: lfc[i], se: se[i], df2: df2.get(i).copied().unwrap_or(f64::INFINITY), ..Default::default() };
             o.treat_p(tau).unwrap_or(f64::NAN)
         })
         .collect();
