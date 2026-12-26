@@ -154,7 +154,7 @@ fn between(pos: f32, g: usize) -> (usize, usize, f64) {
     (lo, (lo + 1).min(g - 1), p - lo as f64)
 }
 
-/// The curves of the knots of either fold (per knot the lfdr of every score bin): real units against the null units placed by that fold,
+/// The curves of the knots of either fold (per knot the lfdr of every score bin, before the limit at 1): real units against the null units placed by that fold,
 /// the sets of weight `w`, `bin` the score bin of a unit the curve counts.
 pub(crate) fn knots(real: &[Unit], null: &[Vec<Unit>], w: &[f64], nb: usize, bin: impl Fn(&Unit) -> Option<usize> + Sync) -> [Vec<Vec<f64>>; 2] {
     let all_w: f64 = w.iter().sum();
@@ -192,10 +192,19 @@ pub(crate) fn knots(real: &[Unit], null: &[Vec<Unit>], w: &[f64], nb: usize, bin
 
 /// The lfdr of score bin `b` at a place: between its knots, the mean of the folds that place the unit; None without one.
 pub(crate) fn read(knots: &[Vec<Vec<f64>>; 2], b: usize, pos: Pos) -> Option<f64> {
+    read_by(knots, b, pos, |x| if x > 1.0 { 1.0 } else { x })
+}
+
+/// `read` of the curves before their limit at 1
+pub(crate) fn read_open(knots: &[Vec<Vec<f64>>; 2], b: usize, pos: Pos) -> Option<f64> {
+    read_by(knots, b, pos, |x| x)
+}
+
+fn read_by(knots: &[Vec<Vec<f64>>; 2], b: usize, pos: Pos, f: impl Fn(f64) -> f64) -> Option<f64> {
     let (mut s, mut n) = (0.0, 0.0);
     for (k, p) in knots.iter().zip(pos).filter(|(k, p)| !k.is_empty() && !p.is_nan()) {
         let (lo, hi, t) = between(p, k.len());
-        s += (1.0 - t) * k[lo][b] + t * k[hi][b];
+        s += (1.0 - t) * f(k[lo][b]) + t * f(k[hi][b]);
         n += 1.0;
     }
     (n > 0.0).then(|| s / n)

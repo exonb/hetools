@@ -65,16 +65,19 @@ pub struct Post {
     pub lfdr: Vec<f64>,
     /// the lfdr given the gene's own stability under the permutations (`he_fdr::cond`): what ranks and calls the genes
     pub clfdr: Vec<f64>,
+    /// the clfdr before its limit at 1, and its level where no gene changes (`he_fdr::Lfdr::open`)
+    pub clfdr_raw: Vec<f64>,
+    pub clfdr_top: Vec<f64>,
     pub call: Vec<bool>,
 }
 
 /// The columns of `Post` in a table (after the test's own): TREAT p and BH, posterior mean log2 fold change, local false sign rate,
-/// P(|log2 fold| > log2 treat), lfdr of the permutations, the same given the gene's stability (clfdr), call (clfdr below the cut; 1 / 0)
-pub const NAMES: [&str; 8] = ["pvalue_treat", "padj_treat", "lfc_post", "lfsr", "post_fold", "lfdr", "clfdr", "call"];
+/// P(|log2 fold| > log2 treat), lfdr of the permutations, the same given the gene's stability (clfdr), that before its limit at 1 and its level where no gene changes, call (clfdr below the cut; 1 / 0)
+pub const NAMES: [&str; 10] = ["pvalue_treat", "padj_treat", "lfc_post", "lfsr", "post_fold", "lfdr", "clfdr", "clfdr_raw", "clfdr_top", "call"];
 
 /// row `i` of `Post`'s columns, as the cells of `row` ([`NAMES`])
 pub fn put(row: &mut Row, p: &Post, i: usize) {
-    for v in [p.p_treat[i], p.padj_treat[i], p.lfc_post[i], p.lfsr[i], p.p_big[i], p.lfdr[i], p.clfdr[i]] {
+    for v in [p.p_treat[i], p.padj_treat[i], p.lfc_post[i], p.lfsr[i], p.p_big[i], p.lfdr[i], p.clfdr[i], p.clfdr_raw[i], p.clfdr_top[i]] {
         row.cell(&crate::write::na(v));
     }
     row.cell(&B01(p.call[i]));
@@ -97,6 +100,7 @@ pub fn post(name: &str, lfc: &[f64], se: &[f64], pt: Vec<f64>, qt: Vec<f64>, fol
         (vec![f64::NAN; n], vec![f64::NAN; n], vec![f64::NAN; n], "ash: no standard error (no single effect)".to_string())
     };
     let mut real = units(&pt, &qt, lfc);
+    let (mut clfdr_raw, mut clfdr_top) = (vec![f64::NAN; n], vec![f64::NAN; n]);
     let (lfdr, clfdr, perm_note) = match null {
         Null::Perm(mut null, splits) if !null.is_empty() => {
             he_fdr::stratify(&mut real, &mut null, Rule::All, splits.even, Default::default(), |_| true);
@@ -105,6 +109,11 @@ pub fn post(name: &str, lfc: &[f64], se: &[f64], pt: Vec<f64>, qt: Vec<f64>, fol
             let l = c.lfdr.as_deref();
             let v: Vec<f64> = pt.iter().map(|&p| l.map_or(f64::NAN, |l| l.at(p))).collect();
             let cv: Vec<f64> = real.iter().zip(&pt).map(|(u, p)| l.filter(|_| p.is_finite()).map_or(f64::NAN, |l| l.of_unit(u))).collect();
+            if let Some(l) = l {
+                for (i, u) in real.iter().enumerate().filter(|&(i, _)| pt[i].is_finite()) {
+                    [clfdr_raw[i], clfdr_top[i]] = l.open(u.rank_value(), u.pos);
+                }
+            }
             let note = format!(
                 "{} permutations ({} available{}), clfdr < {}: {}",
                 null.len(),
@@ -136,5 +145,5 @@ pub fn post(name: &str, lfc: &[f64], se: &[f64], pt: Vec<f64>, qt: Vec<f64>, fol
         perm_note,
         call.iter().filter(|&&c| c).count()
     );
-    Ok((Post { p_treat: pt, padj_treat: qt, lfc_post, lfsr, p_big, lfdr, clfdr, call }, note))
+    Ok((Post { p_treat: pt, padj_treat: qt, lfc_post, lfsr, p_big, lfdr, clfdr, clfdr_raw, clfdr_top, call }, note))
 }

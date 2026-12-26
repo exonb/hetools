@@ -3,11 +3,14 @@
 //! In a bin of the score (-log10 of the raw p, of the view's q without one; bins of `NLP_BIN`), the mean permuted count against the real
 //! count is the share of the real units there that the noise alone gives: lfdr = mean permuted / real. The ratio is taken over runs of bins
 //! that hold at least one real unit, made non-decreasing towards the larger p (pool adjacent violators, weighted by the real counts) and
-//! kept <= 1; P(real) = 1 - lfdr. The mean lfdr of the units above a cut-off is the curve's own estimate there (`fdr_est` of the raw-p
+//! kept <= 1 (`open`: before that limit); P(real) = 1 - lfdr. The mean lfdr of the units above a cut-off is the curve's own estimate there (`fdr_est` of the raw-p
 //! curve); the lfdr of one unit is what that unit alone carries.
 //! The units are all the tested ones (`Rule::All`), never those past a |dPSI| limit: the real labels pass a limit more often than the
 //! permuted ones, so the two sides would not be the same units, and the units below the limit would read a curve they are not in. The
 //! effect is read once, by the call rule. The share of nulls is taken as 1: the posterior is conservative, like the curve.
+//! The ratio is then f0 / f, and goes past 1: where no unit is real it is 1 / (the share of nulls), its level at the largest p (`top`).
+//! ratio / top = the posterior with the share of nulls read from the curve. A unit between 1 and `top` still carries some evidence, which
+//! the limit at 1 hides; both are kept (`Lfdr::open`) for a reading that adds the evidence of another data set.
 use crate::cond::{self, Pos};
 use crate::{nlp_bin, Rule, Unit, NLP_BIN, NLP_BINS};
 
@@ -15,12 +18,14 @@ use crate::{nlp_bin, Rule, Unit, NLP_BIN, NLP_BINS};
 #[derive(Clone, Debug, Default)]
 pub struct Lfdr {
     pub bins: Vec<f64>,
+    /// `bins` before the limit at 1
+    pub raw: Vec<f64>,
     /// per bin: real units, mean permuted units (the table `<label>_lfdr`)
     pub real: Vec<u32>,
     pub null: Vec<f64>,
     /// the last bin (p at or below 10^-(top x NLP_BIN) share it); 0 = `NLP_BINS`
     pub top: u32,
-    /// [clfdr] per fold and knot of the stability the lfdr of every bin (`crate::cond`); empty without placed units
+    /// [clfdr] per fold and knot of the stability the lfdr of every bin before the limit at 1 (`crate::cond`); empty without placed units
     pub knots: [Vec<Vec<f64>>; 2],
 }
 
@@ -38,7 +43,7 @@ fn bin_to(p: f64, top: u32) -> u32 {
     ((-p.log10() / NLP_BIN).floor() as i64).clamp(0, top as i64) as u32
 }
 
-/// The lfdr of every bin from its real (`r`) and expected null (`n`) units: see `Lfdr::from_counts`.
+/// The lfdr of every bin, before the limit at 1, from its real (`r`) and expected null (`n`) units: see `Lfdr::from_counts`.
 pub(crate) fn steps(r: &[f64], n: &[f64]) -> Vec<f64> {
     let nb = r.len();
     // runs of bins from the most significant down, each closed once it holds a real unit; the permuted units beyond the last real one
@@ -76,7 +81,7 @@ pub(crate) fn steps(r: &[f64], n: &[f64]) -> Vec<f64> {
     let mut bins = vec![f64::NAN; nb];
     let mut k = 0;
     for (s, w, c) in blocks {
-        let v = (s / w).min(1.0);
+        let v = s / w;
         for &(hi, lo, _, _) in &runs[k..k + c] {
             for x in &mut bins[lo..=hi] {
                 *x = v;
@@ -138,8 +143,9 @@ impl Lfdr {
         if r.iter().all(|&x| x == 0) {
             return None;
         }
-        let bins = steps(&r.iter().map(|&x| x as f64).collect::<Vec<_>>(), &n);
-        Some(Lfdr { bins, real: r, null: n, top, knots: Default::default() })
+        let raw = steps(&r.iter().map(|&x| x as f64).collect::<Vec<_>>(), &n);
+        let bins = raw.iter().map(|&x| if x > 1.0 { 1.0 } else { x }).collect();
+        Some(Lfdr { bins, raw, real: r, null: n, top, knots: Default::default() })
     }
 
     /// the local fdr of a unit of score `s` (raw p; the view's q without one); NaN when `s` is not finite
@@ -160,6 +166,15 @@ impl Lfdr {
             return f64::NAN;
         }
         cond::read(&self.knots, self.bin(s), pos).unwrap_or_else(|| self.at(s))
+    }
+
+    /// [clfdr] `cond` before the limit at 1, and its level where no unit is real (the largest p)
+    pub fn open(&self, s: f64, pos: Pos) -> [f64; 2] {
+        if !s.is_finite() {
+            return [f64::NAN; 2];
+        }
+        let at = |b: usize| cond::read_open(&self.knots, b, pos).unwrap_or_else(|| self.raw.get(b).copied().unwrap_or(f64::NAN));
+        [at(self.bin(s)), at(0)]
     }
 
     /// [clfdr] `cond` of a unit
