@@ -38,6 +38,9 @@ pub enum Fmt {
     Nums,
     /// integers `,`-joined, empty when none
     Ints,
+    /// a set of flags stored as the bits of an integer: the names of the bits set (bit k: name k), `;`-joined, `NA` when none (tag
+    /// `bits:a,b,c`)
+    Bits(Vec<String>),
     /// a missing value (or an empty list) is `NA`
     Na(Box<Fmt>),
     /// a missing value is an empty cell
@@ -60,6 +63,7 @@ impl sfmt::Display for Fmt {
             Fmt::List(x) => write!(f, "list:{x}"),
             Fmt::Nums => f.write_str("nums"),
             Fmt::Ints => f.write_str("ints"),
+            Fmt::Bits(n) => write!(f, "bits:{}", n.join(",")),
             Fmt::Na(x) => write!(f, "na:{x}"),
             Fmt::Opt(x) => write!(f, "opt:{x}"),
         }
@@ -85,6 +89,7 @@ impl FromStr for Fmt {
             "nums" => Fmt::Nums,
             "ints" => Fmt::Ints,
             "list" => Fmt::List(Box::new(rest.parse()?)),
+            "bits" => Fmt::Bits(if rest.is_empty() { Vec::new() } else { rest.split(',').map(String::from).collect() }),
             "na" => Fmt::Na(Box::new(rest.parse()?)),
             "opt" => Fmt::Opt(Box::new(rest.parse()?)),
             _ => return Err(Error::msg(format!("cell format {s:?}"))),
@@ -105,6 +110,24 @@ pub enum Val<'a> {
     List(Vec<Val<'a>>),
 }
 
+/// The names of the bits of `k` set, `;`-joined, `NA` when none.
+pub fn bits(names: &[String], k: u64, out: &mut Vec<u8>) {
+    if k == 0 {
+        out.extend_from_slice(b"NA");
+        return;
+    }
+    let mut first = true;
+    for (i, n) in names.iter().enumerate().take(64) {
+        if k >> i & 1 == 1 {
+            if !first {
+                out.push(b';');
+            }
+            out.extend_from_slice(n.as_bytes());
+            first = false;
+        }
+    }
+}
+
 /// The text of a stored value in format `f` (the text the cell writes itself).
 pub fn render(f: &Fmt, v: &Val<'_>, out: &mut Vec<u8>) {
     match (f, v) {
@@ -119,6 +142,8 @@ pub fn render(f: &Fmt, v: &Val<'_>, out: &mut Vec<u8>) {
         (Fmt::List(x), Val::List(l)) => join(x, l, b';', out),
         (Fmt::Nums, Val::List(l)) => join(&Fmt::Num, l, b',', out),
         (Fmt::Ints, Val::List(l)) => join(&Fmt::Int, l, b',', out),
+        (Fmt::Bits(n), Val::U64(k)) => bits(n, *k, out),
+        (Fmt::Bits(n), Val::I64(k)) => bits(n, *k as u64, out),
         (_, Val::Na) => out.extend_from_slice(b"NA"),
         (f, v) => {
             let x = match *v {
