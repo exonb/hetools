@@ -23,7 +23,7 @@ use crate::out::{Sink, Table};
 /// perm_p below this: `unstable`
 pub const UNSTABLE_P: f64 = 0.05;
 
-/// The effect rule of a call: |dPSI as a share of the larger group PSI| >= `min_pct` and |dPSI| >= `min_abs` (the absolute floor: a
+/// The effect rule of a call: |relative change| (`pct`: of the ratio of the two forms, OR - 1) >= `min_pct` and |dPSI| >= `min_abs` (the absolute floor: a
 /// large share of a tiny PSI is no change). A limit <= 0 is no condition (the call is the score alone, a missing value passes); under a
 /// limit a missing value is no effect.
 #[derive(Clone, Copy, Debug, PartialEq)]

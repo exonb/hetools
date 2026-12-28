@@ -278,7 +278,7 @@ impl Unit {
     pub fn new(p: f64, q: f64, dpsi: f64, lim: f64, fixed: f64) -> Self {
         Unit { p, q, dpsi, lim: if lim.is_finite() { lim } else { fixed }, cut: p, q_in: 0.0, place: crate::locate::NONE, kind: 0, pct: dpsi, raw: dpsi, id: crate::locate::NONE, pos: crate::cond::POS_NONE }
     }
-    /// the effects of the call rule: `pct` (dPSI as a share of the larger group PSI) and `raw` (the plain dPSI)
+    /// the effects of the call rule: `pct` (the relative change: of the ratio of the two forms, OR - 1) and `raw` (the plain dPSI)
     pub fn effects(mut self, pct: f64, raw: f64) -> Self {
         self.pct = pct;
         self.raw = raw;
