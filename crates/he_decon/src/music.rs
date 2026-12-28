@@ -236,6 +236,7 @@ pub fn run(p: &Prepared, mo: &MusicOpts) -> Result<Decon> {
         resid: stats.iter().map(|s| s.1).collect(),
         markers: vec![],
         unstable,
+        unexplained: vec![f64::NAN; p.samples.len()],
         expr: None,
         log,
     })

@@ -11,6 +11,13 @@
 //! each type in all samples; then θ again on φ̃. The factor is shared by the types, so it cannot move the fractions by
 //! itself: it removes the part of the mismatch every type shares.
 //!
+//! State genes: a gene whose bulk level the fitted mixture misses by more than `state_fold` (log2) in some sample, with
+//! enough reads, is a cell state or a cell type the reference does not hold (a fetal program, a tumour, a metabolic switch).
+//! Left in, its reads go to whichever type carries a trace of it and move that type's share. Such genes are dropped from
+//! every sample (the same genes for all, so groups stay comparable) and the fit repeated until no gene is left out; their
+//! reads beyond the mixture's prediction are reported per sample as `unexplained`; the fractions are those of the explained
+//! reads.
+//!
 //! The Z of the last pass is the expression of every gene inside every type in each bulk sample (`expr/<type>.csv`).
 //! The fractions are RNA (read) shares; cell shares with the RNA per cell of the reference.
 use crate::{convert, fit_stats, Decon, Kind, Prepared};
@@ -26,11 +33,15 @@ pub struct PrismOpts {
     pub expr: bool,
     /// floor of a reference profile entry (before renormalising)
     pub pseudo: f64,
+    /// drop the genes the fit misses by more than this (log2, fit v observed) in some sample; 0 = keep every gene
+    pub state_fold: f64,
+    /// reads (observed or fitted) a sample needs for its miss to count
+    pub state_reads: f64,
 }
 
 impl Default for PrismOpts {
     fn default() -> Self {
-        PrismOpts { sigma: 2.0, tol: 1e-8, max_iter: 5000, expr: false, pseudo: 1e-8 }
+        PrismOpts { sigma: 2.0, tol: 1e-8, max_iter: 5000, expr: false, pseudo: 1e-8, state_fold: 3.0, state_reads: 20.0 }
     }
 }
 
@@ -184,44 +195,114 @@ fn update(phi: &[f64], zs: &[Vec<f64>], k: usize, ng: usize, sigma: f64) -> (Vec
     (out, gam)
 }
 
+/// The profile without the dropped genes, every type renormalised.
+fn restrict(phi: &[f64], keep: &[bool], k: usize) -> Vec<f64> {
+    let mut out = phi.to_vec();
+    for (g, &on) in keep.iter().enumerate() {
+        if !on {
+            out[g * k..(g + 1) * k].iter_mut().for_each(|x| *x = 0.0);
+        }
+    }
+    for t in 0..k {
+        let s: f64 = (0..keep.len()).map(|g| out[g * k + t]).sum::<f64>().max(1e-300);
+        (0..keep.len()).for_each(|g| out[g * k + t] /= s);
+    }
+    out
+}
+
+/// One fit on the kept genes: θ (first pass, reference update, second pass) and the updated profile.
+fn fit(p: &Prepared, nzs: &[Vec<(usize, f64)>], phi0: &[f64], k: usize, o: &PrismOpts, log: &mut Vec<String>) -> (Vec<Vec<f64>>, Vec<f64>) {
+    let ng = p.gene_id.len();
+    let flat = vec![1.0 / k as f64; k];
+    let th: Vec<Vec<f64>> = he_par::map(nzs, |nz| theta(nz, phi0, k, &flat, o));
+    if o.sigma <= 0.0 {
+        return (th, phi0.to_vec());
+    }
+    let zs = he_par::map_pieces(nzs.len(), |r| r.map(|i| allocate(&nzs[i], phi0, k, &th[i], ng)).reduce(add_alloc).unwrap_or_else(|| vec![vec![0.0; ng]; k]))
+        .into_iter()
+        .fold(vec![vec![0.0; ng]; k], add_alloc);
+    let (phi, gam) = update(phi0, &zs, k, ng, o.sigma);
+    let mut sg: Vec<f64> = gam.iter().map(|x| x.abs()).collect();
+    sg.sort_by(f64::total_cmp);
+    log.push(format!(
+        "prism: reference updated per gene (sigma {}): |log factor| median {:.2}, 90% {:.2}, max {:.2}",
+        o.sigma,
+        sg[sg.len() / 2],
+        sg[sg.len() * 9 / 10],
+        sg[sg.len() - 1]
+    ));
+    let th = he_par::map_range(nzs.len(), |i| theta(&nzs[i], &phi, k, &th[i], o));
+    (th, phi)
+}
+
 /// Fractions of every bulk sample (and with `o.expr` the expression inside every type).
 pub fn run(p: &Prepared, o: &PrismOpts) -> Result<Decon> {
     let k = p.types.len();
     let ng = p.gene_id.len();
-    let mut phi = profile(p, o.pseudo);
-    let nzs: Vec<Vec<(usize, f64)>> = p.bulk_counts.iter().map(|c| c.iter().enumerate().filter(|(_, &x)| x > 0.0).map(|(g, &x)| (g, x)).collect()).collect();
-    let flat = vec![1.0 / k as f64; k];
-    let mut th: Vec<Vec<f64>> = he_par::map(&nzs, |nz| theta(nz, &phi, k, &flat, o));
+    let base = profile(p, o.pseudo);
+    let mut keep = vec![true; ng];
+    let mut dropped: Vec<(usize, f64)> = Vec::new();
     let mut log = p.log.clone();
     log.push(format!("prism: {} genes, {} samples, EM fixed point (SQUAREM)", ng, p.samples.len()));
-    if o.sigma > 0.0 {
-        let zs = he_par::map_pieces(nzs.len(), |r| r.map(|i| allocate(&nzs[i], &phi, k, &th[i], ng)).reduce(add_alloc).unwrap_or_else(|| vec![vec![0.0; ng]; k]))
-            .into_iter()
-            .fold(vec![vec![0.0; ng]; k], add_alloc);
-        let (phi2, gam) = update(&phi, &zs, k, ng, o.sigma);
-        let mut sg: Vec<f64> = gam.iter().map(|x| x.abs()).collect();
-        sg.sort_by(f64::total_cmp);
-        log.push(format!(
-            "prism: reference updated per gene (sigma {}): |log factor| median {:.2}, 90% {:.2}, max {:.2}",
-            o.sigma,
-            sg[sg.len() / 2],
-            sg[sg.len() * 9 / 10],
-            sg[sg.len() - 1]
-        ));
-        phi = phi2;
-        th = he_par::map_range(nzs.len(), |i| theta(&nzs[i], &phi, k, &th[i], o));
-    }
-    let stats: Vec<(f64, f64)> = he_par::map_range(nzs.len(), |i| {
-            let (nz, t, x) = (&nzs[i], &th[i], &p.bulk_counts[i]);
-            let n: f64 = nz.iter().map(|v| v.1).sum();
-            let fit: Vec<f64> = (0..ng).map(|g| n * (0..k).map(|u| phi[g * k + u] * t[u]).sum::<f64>()).collect();
-            fit_stats(&fit, x)
+    let (th, phi, nzs) = loop {
+        let nzs: Vec<Vec<(usize, f64)>> =
+            p.bulk_counts.iter().map(|c| c.iter().enumerate().filter(|&(g, &x)| x > 0.0 && keep[g]).map(|(g, &x)| (g, x)).collect()).collect();
+        let (th, phi) = fit(p, &nzs, &restrict(&base, &keep, k), k, o, &mut log);
+        if o.state_fold <= 0.0 || dropped.len() > ng / 2 {
+            break (th, phi, nzs);
+        }
+        // the worst miss of every kept gene over the samples
+        let miss: Vec<f64> = he_par::map_range(ng, |g| {
+            if !keep[g] {
+                return 0.0;
+            }
+            let row = &phi[g * k..(g + 1) * k];
+            (0..nzs.len())
+                .map(|i| {
+                    let n: f64 = nzs[i].iter().map(|v| v.1).sum();
+                    let f = n * row.iter().zip(&th[i]).map(|(a, b)| a * b).sum::<f64>();
+                    let x = p.bulk_counts[i][g];
+                    if x.max(f) < o.state_reads { 0.0 } else { ((x + 1.0) / (f + 1.0)).log2().abs() }
+                })
+                .fold(0.0, f64::max)
         });
+        let new: Vec<(usize, f64)> = miss.iter().enumerate().filter(|(_, &m)| m > o.state_fold).map(|(g, &m)| (g, m)).collect();
+        if new.is_empty() {
+            break (th, phi, nzs);
+        }
+        log.push(format!("prism: {} state genes the fit misses by more than 2^{} left out, refit", new.len(), o.state_fold));
+        for &(g, _) in &new {
+            keep[g] = false;
+        }
+        dropped.extend(new);
+    };
+    let stats: Vec<(f64, f64)> = he_par::map_range(nzs.len(), |i| {
+            let (nz, t) = (&nzs[i], &th[i]);
+            let n: f64 = nz.iter().map(|v| v.1).sum();
+            let (fit, x): (Vec<f64>, Vec<f64>) =
+                (0..ng).filter(|&g| keep[g]).map(|g| (n * (0..k).map(|u| phi[g * k + u] * t[u]).sum::<f64>(), p.bulk_counts[i][g])).unzip();
+            fit_stats(&fit, &x)
+        });
+    // a sample's unexplained reads: what its dropped genes hold beyond what the fitted mixture predicts from the reference
+    // (a protocol difference of these genes is in every sample alike: compare samples, not the absolute level)
+    let unexplained: Vec<f64> = (0..nzs.len())
+        .map(|i| {
+            let c = &p.bulk_counts[i];
+            let tot: f64 = c.iter().sum::<f64>().max(1e-300);
+            dropped.iter().map(|&(g, _)| (c[g] - tot * base[g * k..(g + 1) * k].iter().zip(&th[i]).map(|(a, b)| a * b).sum::<f64>()).max(0.0)).sum::<f64>() / tot
+        })
+        .collect();
+    if !dropped.is_empty() {
+        let mut u = unexplained.clone();
+        u.sort_by(f64::total_cmp);
+        log.push(format!("prism: {} state genes left out, unexplained reads per sample {:.3}..{:.3}", dropped.len(), u[0], u[u.len() - 1]));
+    }
     let expr = o.expr.then(|| {
         let per: Vec<Vec<Vec<f64>>> = he_par::map_range(nzs.len(), |i| allocate(&nzs[i], &phi, k, &th[i], ng));
         // [sample][type][gene] -> [type][sample][gene]
         (0..k).map(|t| per.iter().map(|s| s[t].clone()).collect()).collect()
     });
+    dropped.sort_by(|a, b| b.1.total_cmp(&a.1));
     Ok(Decon {
         method: "prism",
         samples: p.samples.clone(),
@@ -233,7 +314,8 @@ pub fn run(p: &Prepared, o: &PrismOpts) -> Result<Decon> {
         r: stats.iter().map(|s| s.0).collect(),
         resid: stats.iter().map(|s| s.1).collect(),
         markers: vec![],
-        unstable: vec![],
+        unstable: dropped,
+        unexplained,
         expr,
         log,
     })

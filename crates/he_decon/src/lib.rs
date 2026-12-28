@@ -118,7 +118,8 @@ fn strip_version(id: &str) -> &str {
 
 /// Genes whose bulk / single-cell levels depend on the protocol more than on the cell type (BayesPrism drops the same
 /// classes): mitochondrial, ribosomal proteins, sex-linked (the samples' sex, not the cell type), nuclear-retained lncRNA
-/// (high in single-nucleus data).
+/// (high in single-nucleus data); haemoglobins (the blood in the tissue, a cell type no heart reference holds, otherwise
+/// given to whichever type expresses a trace of them).
 fn protocol_gene(sym: &str) -> bool {
     let s = sym.to_ascii_uppercase();
     if s.starts_with("MT-") || s.starts_with("MRPL") || s.starts_with("MRPS") {
@@ -130,7 +131,8 @@ fn protocol_gene(sym: &str) -> bool {
     }
     matches!(
         s.as_str(),
-        "XIST" | "TSIX" | "UTY" | "DDX3Y" | "EIF2S3Y" | "KDM5D" | "RPS4Y1" | "ZFY" | "USP9Y" | "NLGN4Y" | "EIF1AY" | "MALAT1" | "NEAT1" | "MEG3" | "KCNQ1OT1"
+        "HBA1" | "HBA2" | "HBB" | "HBD" | "HBG1" | "HBG2" | "HBE1" | "HBZ" | "HBM" | "HBQ1" | "HBA-A1" | "HBA-A2" | "HBA-X" | "HBB-BS"
+            | "HBB-BT" | "HBB-B1" | "HBB-B2" | "HBB-Y" | "HBB-BH1" | "HBQ1A" | "HBQ1B" | "HBE2" | "HBG" | "XIST" | "TSIX" | "UTY" | "DDX3Y" | "EIF2S3Y" | "KDM5D" | "RPS4Y1" | "ZFY" | "USP9Y" | "NLGN4Y" | "EIF1AY" | "MALAT1" | "NEAT1" | "MEG3" | "KCNQ1OT1"
     )
 }
 
@@ -311,8 +313,10 @@ pub struct Decon {
     pub resid: Vec<f64>,
     /// marker genes (index, type) where the method uses a signature
     pub markers: Vec<(usize, usize)>,
-    /// genes dropped by the condition-aware fit (index, change score)
+    /// genes dropped by the condition-aware fit (music) or as state genes the reference cannot explain (prism): (index, score)
     pub unstable: Vec<(usize, f64)>,
+    /// share of every sample's reads on the dropped state genes (prism), NaN where the method has none
+    pub unexplained: Vec<f64>,
     /// per type, per sample: the counts of every prepared gene the fit gives to the type (prism)
     pub expr: Option<Vec<Vec<Vec<f64>>>>,
     pub log: Vec<String>,
@@ -377,6 +381,7 @@ pub fn run_nnls(p: &Prepared, o: &Opts) -> Result<Decon> {
         resid: fits.iter().map(|f| f.3).collect(),
         markers: mk,
         unstable: vec![],
+        unexplained: vec![f64::NAN; p.samples.len()],
         expr: None,
         log,
     })
@@ -403,18 +408,18 @@ fn num(v: f64, prec: usize) -> String {
 }
 
 fn frac_table(d: &Decon, f: &[Vec<f64>]) -> String {
-    let mut s = format!("sample,{},scale,r,resid\n", d.types.join(","));
+    let mut s = format!("sample,{},scale,r,resid,unexplained\n", d.types.join(","));
     for i in 0..d.samples.len() {
         let v: Vec<String> = f[i].iter().map(|x| num(*x, 5)).collect();
-        let _ = writeln!(s, "{},{},{},{},{}", d.samples[i], v.join(","), num(d.scale[i], 4), num(d.r[i], 4), num(d.resid[i], 4));
+        let _ = writeln!(s, "{},{},{},{},{},{}", d.samples[i], v.join(","), num(d.scale[i], 4), num(d.r[i], 4), num(d.resid[i], 4), num(d.unexplained[i], 4));
     }
     s
 }
 
-/// Write into `out`: `fractions.csv` (sample, one column per type, scale, r, resid; the method's own kind, see log.txt)
+/// Write into `out`: `fractions.csv` (sample, one column per type, scale, r, resid, unexplained; the method's own kind, see log.txt)
 /// and, with the cells per type known, `fractions_rna.csv` / `fractions_cells.csv` (both kinds); `signature.csv` (marker
 /// genes: gene_id, gene_symbol, marked type, CPM per type), `unstable_genes.csv` (genes left out by the condition-aware
-/// fit), `expr/<type>.csv` (the counts of every gene the fit gives to the type in each sample), `log.txt`.
+/// fit or as state genes), `expr/<type>.csv` (the counts of every gene the fit gives to the type in each sample), `log.txt`.
 pub fn write(d: &Decon, p: &Prepared, out: &Path) -> Result<()> {
     fs::create_dir_all(out)?;
     fs::write(out.join("fractions.csv"), frac_table(d, &d.frac))?;
