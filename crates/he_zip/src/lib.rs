@@ -27,9 +27,11 @@ pub use mem::{bgzf, bgzf_block, crc32, deflate, deflate_with, gunzip, gzip, gzip
 pub use read::{open, reader, Reader};
 pub use write::{create, create_with, writer, writer_with, Writer};
 
-/// Compression level. `Fast` for scratch and large intermediate files, `Best` for files stored long and read often.
+/// Compression level. `Fastest` (deflate 1) for output written at the speed of its producer (an aligner's BAM), `Fast` for scratch
+/// and large intermediate files, `Best` for files stored long and read often.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Level {
+    Fastest,
     Fast,
     #[default]
     Default,

@@ -2,6 +2,7 @@
 //! memory) holding named, typed, 64-byte aligned columns behind a 16384-byte
 //! header. No pointers inside, so a block can be shared between processes or
 //! written to disk as it is. `cols` has views for text, lists and matrices;
+//! `map` maps a whole file read-only (OS calls only, Unix and Windows);
 //! `he_schema` generates typed views from schema text.
 //!
 //! Values are little-endian; big-endian targets are not supported.
@@ -20,6 +21,7 @@
 use std::fmt;
 
 pub mod cols;
+pub mod map;
 
 #[cfg(target_endian = "big")]
 compile_error!("he_block assumes a little-endian target");

@@ -27,7 +27,6 @@
 //! # Ok(()) }
 //! ```
 mod manifest;
-mod map;
 mod pick;
 mod arr;
 pub mod rec;

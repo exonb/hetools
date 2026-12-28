@@ -1,7 +1,7 @@
 //! Reader: the file is mapped (or a buffer copied to 8-byte alignment), the manifest decoded at open; columns are viewed in
 //! place as typed slices.
 use crate::manifest::decode;
-use crate::map::Map;
+use he_block::map::Map;
 use crate::pod::{cast, Pod};
 use crate::types::*;
 use crate::write::Section;

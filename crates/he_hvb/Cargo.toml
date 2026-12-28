@@ -9,4 +9,5 @@ description = "HVB3 bundles: one file of typed columnar tables (raw little-endia
 workspace = true
 
 [dependencies]
+he_block = { workspace = true }
 he_rec = { workspace = true }

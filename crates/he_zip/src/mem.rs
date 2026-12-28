@@ -64,6 +64,7 @@ pub fn zlib(raw: &[u8]) -> Vec<u8> {
 pub fn zlib_with(raw: &[u8], l: Level) -> Vec<u8> {
     // header: deflate, 32 KiB window, the level's class, no dictionary (a multiple of 31)
     let head: [u8; 2] = match l {
+        Level::Fastest => [0x78, 0x01],
         Level::Fast => [0x78, 0x5e],
         Level::Default => [0x78, 0x9c],
         Level::Best => [0x78, 0xda],

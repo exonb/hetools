@@ -11,7 +11,7 @@ pub mod robust;
 pub mod rule;
 pub mod spec;
 
-pub use fit::{BinUnit, DmUnit, TestPlan, TestResult};
+pub use fit::{Bin, BinUnit, DmUnit, Pick, TestPlan, TestResult, UnitBlock, Units};
 pub use spec::ModelSpec;
 
 /// Settings of the design-model tests (the `model:` block)

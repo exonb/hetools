@@ -1,7 +1,7 @@
 //! The rules of the two-group bin test that several bin tests share: which units are testable, the null of the
 //! test (dPSI = 0, or TREAT on the log odds ratio) and the |dPSI| limit of a call (fixed, adapted to the depth of the unit, or none under
 //! TREAT, whose test holds the change itself).
-use super::fit::{BinUnit, TestOut};
+use super::fit::{Bin, BinUnit, TestOut};
 
 #[derive(Clone, Copy, Debug)]
 pub struct BinRule {
@@ -37,9 +37,14 @@ pub fn null_p(o: &TestOut, r: &BinRule) -> f64 {
 
 /// Is the unit testable: reads at all, `min_mean` per sample, both forms seen in `min_both` of the samples.
 pub fn testable(u: &BinUnit, r: &BinRule) -> bool {
+    testable_bin(u.bin(), r)
+}
+
+/// `testable` of a borrowed unit
+pub fn testable_bin(u: Bin<'_>, r: &BinRule) -> bool {
     let n = u.ijc.len() as f64;
-    let tot: f64 = u.ijc.iter().zip(&u.sjc).map(|(a, b)| a + b).sum();
-    let both = u.ijc.iter().zip(&u.sjc).filter(|(a, b)| **a > 0.0 && **b > 0.0).count() as f64;
+    let tot: f64 = u.ijc.iter().zip(u.sjc).map(|(a, b)| a + b).sum();
+    let both = u.ijc.iter().zip(u.sjc).filter(|(a, b)| **a > 0.0 && **b > 0.0).count() as f64;
     tot > 0.0 && tot / n >= r.min_mean && both >= n * r.min_both
 }
 

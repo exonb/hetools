@@ -11,6 +11,7 @@ const HEAD: usize = 20;
 
 pub(crate) fn level(l: Level) -> u32 {
     match l {
+        Level::Fastest => 1,
         Level::Fast => 3,
         Level::Default => 6,
         Level::Best => 9,
@@ -21,7 +22,7 @@ pub(crate) fn level(l: Level) -> u32 {
 pub(crate) fn write(raw: &[u8], l: Level, out: &mut Vec<u8>) {
     let at = out.len();
     let xfl = match l {
-        Level::Fast => 4,
+        Level::Fastest | Level::Fast => 4,
         Level::Default => 0,
         Level::Best => 2,
     };

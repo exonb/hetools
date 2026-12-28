@@ -24,7 +24,8 @@ use crate::out::{Sink, Table};
 pub const UNSTABLE_P: f64 = 0.05;
 
 /// The effect rule of a call: |dPSI as a share of the larger group PSI| >= `min_pct` and |dPSI| >= `min_abs` (the absolute floor: a
-/// large share of a tiny PSI is no change). A missing value is no effect.
+/// large share of a tiny PSI is no change). A limit <= 0 is no condition (the call is the score alone, a missing value passes); under a
+/// limit a missing value is no effect.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Effect {
     pub min_pct: f64,
@@ -33,7 +34,7 @@ pub struct Effect {
 
 impl Effect {
     pub fn keeps(&self, pct: f64, dpsi: f64) -> bool {
-        pct.abs() >= self.min_pct && dpsi.abs() >= self.min_abs
+        (self.min_pct <= 0.0 || pct.abs() >= self.min_pct) && (self.min_abs <= 0.0 || dpsi.abs() >= self.min_abs)
     }
 }
 

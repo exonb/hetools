@@ -589,6 +589,132 @@ impl BinUnit {
             })
             .collect()
     }
+    /// the unit as a borrowed view
+    pub fn bin(&self) -> Bin<'_> {
+        Bin { ijc: &self.ijc, sjc: &self.sjc, off: self.off, lens: self.lens }
+    }
+}
+
+/// One unit as the tests read it: its samples' inclusion / skipping reads, borrowed from a [`BinUnit`] or a row of a [`UnitBlock`].
+#[derive(Clone, Copy, Debug)]
+pub struct Bin<'a> {
+    pub ijc: &'a [f64],
+    pub sjc: &'a [f64],
+    pub off: f64,
+    pub lens: (i64, i64),
+}
+
+impl Bin<'_> {
+    pub fn tot(&self) -> Vec<f64> {
+        self.ijc.iter().zip(self.sjc).map(|(a, b)| a + b).collect()
+    }
+    /// `BinUnit::psi_pc`
+    pub fn psi_pc(&self, pc: f64) -> Vec<f64> {
+        let li = self.off.exp();
+        self.ijc.iter().zip(self.sjc).map(|(&i, &s)| {
+            let (a, s) = ((i + pc) / li, s + pc);
+            if a + s > 0.0 { a / (a + s) } else { f64::NAN }
+        }).collect()
+    }
+    /// owned copy
+    pub fn to_unit(&self) -> BinUnit {
+        BinUnit { ijc: self.ijc.to_vec(), sjc: self.sjc.to_vec(), off: self.off, lens: self.lens }
+    }
+}
+
+/// The units of a test, by index: what the binomial tests take.
+pub trait Units: Sync {
+    fn n(&self) -> usize;
+    fn bin(&self, i: usize) -> Bin<'_>;
+}
+
+impl Units for [BinUnit] {
+    fn n(&self) -> usize {
+        self.len()
+    }
+    fn bin(&self, i: usize) -> Bin<'_> {
+        self[i].bin()
+    }
+}
+
+impl Units for Vec<BinUnit> {
+    fn n(&self) -> usize {
+        self.len()
+    }
+    fn bin(&self, i: usize) -> Bin<'_> {
+        self[i].bin()
+    }
+}
+
+/// Units of one width in one block, unit-major: unit i's samples are `ijc[i * w .. (i + 1) * w]`. Built once per test from the run's
+/// reads and read by every fit and permutation in place (a fit family is a [`Pick`] of it, not a copy).
+#[derive(Clone, Debug, Default)]
+pub struct UnitBlock {
+    pub w: usize,
+    pub ijc: Vec<f64>,
+    pub sjc: Vec<f64>,
+    pub off: Vec<f64>,
+    pub lens: Vec<(i64, i64)>,
+}
+
+impl UnitBlock {
+    pub fn new(w: usize, cap: usize) -> UnitBlock {
+        UnitBlock { w, ijc: Vec::with_capacity(w * cap), sjc: Vec::with_capacity(w * cap), off: Vec::with_capacity(cap), lens: Vec::with_capacity(cap) }
+    }
+    pub fn len(&self) -> usize {
+        self.off.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.off.is_empty()
+    }
+    /// add a unit from its samples' reads (`ijc.len()` = `w`)
+    pub fn push(&mut self, ijc: impl IntoIterator<Item = f64>, sjc: impl IntoIterator<Item = f64>, off: f64, lens: (i64, i64)) {
+        let n = self.ijc.len();
+        self.ijc.extend(ijc);
+        self.sjc.extend(sjc);
+        debug_assert!(self.ijc.len() == n + self.w && self.sjc.len() == n + self.w);
+        self.off.push(off);
+        self.lens.push(lens);
+    }
+    /// unit i's reads, mutable (a correction in place)
+    pub fn reads_mut(&mut self, i: usize) -> (&mut [f64], &mut [f64]) {
+        let r = i * self.w..(i + 1) * self.w;
+        (&mut self.ijc[r.clone()], &mut self.sjc[r])
+    }
+    /// the block of the units `idx` on the columns `cols` (positions in this block's samples)
+    pub fn select(&self, idx: &[u32], cols: &[usize]) -> UnitBlock {
+        let mut b = UnitBlock::new(cols.len(), idx.len());
+        for &k in idx {
+            let u = self.bin(k as usize);
+            b.push(cols.iter().map(|&c| u.ijc[c]), cols.iter().map(|&c| u.sjc[c]), u.off, u.lens);
+        }
+        b
+    }
+}
+
+impl Units for UnitBlock {
+    fn n(&self) -> usize {
+        self.off.len()
+    }
+    fn bin(&self, i: usize) -> Bin<'_> {
+        let r = i * self.w..(i + 1) * self.w;
+        Bin { ijc: &self.ijc[r.clone()], sjc: &self.sjc[r], off: self.off[i], lens: self.lens[i] }
+    }
+}
+
+/// Some units of another set, by index: a fit family of a block without copying it.
+pub struct Pick<'a, U: Units + ?Sized> {
+    pub of: &'a U,
+    pub idx: &'a [u32],
+}
+
+impl<U: Units + ?Sized> Units for Pick<'_, U> {
+    fn n(&self) -> usize {
+        self.idx.len()
+    }
+    fn bin(&self, i: usize) -> Bin<'_> {
+        self.of.bin(self.idx[i] as usize)
+    }
 }
 
 /// Raw statistics of one event in one test, before the moderation.
@@ -717,18 +843,18 @@ fn wald_set(f: &glm::Fit, s: &[usize], p: usize) -> f64 {
 
 /// `bb`: exact beta-binomial likelihood at `rho` [M-3i]; otherwise quasi-likelihood with the
 /// Williams variance at `rho` (rho = 0: binomial) [M-3a, M-3j].
-fn bin_raw(u: &BinUnit, tp: &TestPlan, rho: f64, bb: bool, drop_wald: bool) -> BinRaw {
+fn bin_raw(u: Bin<'_>, tp: &TestPlan, rho: f64, bb: bool, drop_wald: bool) -> BinRaw {
     bin_raw_w(u, tp, rho, bb, drop_wald, None)
 }
 
 /// `bin_raw` with prior weights of the samples (quasi-likelihood path only).
-fn bin_raw_w(u: &BinUnit, tp: &TestPlan, rho: f64, bb: bool, drop_wald: bool, pw: Option<&[f64]>) -> BinRaw {
+fn bin_raw_w(u: Bin<'_>, tp: &TestPlan, rho: f64, bb: bool, drop_wald: bool, pw: Option<&[f64]>) -> BinRaw {
     let m = u.tot();
     let pc = glm::pseudo();
     let (yv, m): (Vec<f64>, Vec<f64>) = if pc > 0.0 {
         (u.ijc.iter().zip(&m).map(|(&y, &t)| if t > 0.0 { y + pc } else { y }).collect(), m.iter().map(|&t| if t > 0.0 { t + 2.0 * pc } else { t }).collect())
     } else {
-        (u.ijc.clone(), m)
+        (u.ijc.to_vec(), m)
     };
     let f1 = if bb { glm::bb_fit(&yv, &m, u.off, &tp.full, rho) } else { glm::irls_w(&yv, &m, u.off, &tp.full, rho, pw) };
     let Some(f1) = f1 else { return BinRaw::default() };
@@ -754,23 +880,23 @@ fn bin_raw_w(u: &BinUnit, tp: &TestPlan, rho: f64, bb: bool, drop_wald: bool, pw
 /// `bbql`: first a binomial pass for the moment ρ and its depth trend, then the Williams-variance
 /// fits at the trended ρ; the moderated dispersion keeps the floor of 1. [M-3j]
 /// `moderate` false: no empirical-Bayes moderation, every event keeps its own dispersion (with the floor) and residual df (control experiment).
-pub fn test_bin_ql(units: &[BinUnit], tp: &TestPlan, trend: bool, bbql: bool, drop_wald: bool, moderate: bool) -> TestResult {
+pub fn test_bin_ql<U: Units + ?Sized>(units: &U, tp: &TestPlan, trend: bool, bbql: bool, drop_wald: bool, moderate: bool) -> TestResult {
     test_bin_ql_pool(units, tp, trend, bbql, drop_wald, moderate, None)
 }
 
 /// `test_bin_ql` whose priors (the ρ̃(a) trend of bbql and the empirical-Bayes dispersion prior) are estimated on the units with
 /// `pool[i]` only; every unit is tested under them (PLAN_geneset GS-3). `None` = every unit (= `test_bin_ql`, same numbers).
-pub fn test_bin_ql_pool(units: &[BinUnit], tp: &TestPlan, trend: bool, bbql: bool, drop_wald: bool, moderate: bool, pool: Option<&[bool]>) -> TestResult {
+pub fn test_bin_ql_pool<U: Units + ?Sized>(units: &U, tp: &TestPlan, trend: bool, bbql: bool, drop_wald: bool, moderate: bool, pool: Option<&[bool]>) -> TestResult {
     test_bin_ql_pool_tol(units, tp, trend, bbql, drop_wald, moderate, pool, 0.0)
 }
 
 /// `test_bin_ql` with the dispersion tolerance `disp_tol` in [0, 1] (`arbiter_disp_tol`): the moderated dispersion becomes phi' = phi^(1 - tol) (phi >= 1), i.e. the
 /// excess dispersion of an event over the floor is trusted by the share 1 - tol; 0 = unchanged, 1 = the variance of the depth trend of rho only.
-pub fn test_bin_ql_tol(units: &[BinUnit], tp: &TestPlan, trend: bool, bbql: bool, drop_wald: bool, moderate: bool, disp_tol: f64) -> TestResult {
+pub fn test_bin_ql_tol<U: Units + ?Sized>(units: &U, tp: &TestPlan, trend: bool, bbql: bool, drop_wald: bool, moderate: bool, disp_tol: f64) -> TestResult {
     test_bin_ql_pool_tol(units, tp, trend, bbql, drop_wald, moderate, None, disp_tol)
 }
 
-pub fn test_bin_ql_pool_tol(units: &[BinUnit], tp: &TestPlan, trend: bool, bbql: bool, drop_wald: bool, moderate: bool, pool: Option<&[bool]>, disp_tol: f64) -> TestResult {
+pub fn test_bin_ql_pool_tol<U: Units + ?Sized>(units: &U, tp: &TestPlan, trend: bool, bbql: bool, drop_wald: bool, moderate: bool, pool: Option<&[bool]>, disp_tol: f64) -> TestResult {
     ql_core(units, tp, trend, bbql, drop_wald, moderate, pool, disp_tol, false)
 }
 
@@ -790,7 +916,7 @@ pub fn test_bin_ql_pool_tol(units: &[BinUnit], tp: &TestPlan, trend: bool, bbql:
 /// the weighted fit moderated as before, the same tests). A group that spreads more at a unit weighs less there (a few people do not
 /// make a shift), one that spreads less weighs more. `TestOut::disp_ratio` = phi_case / phi_control (moderated).
 #[allow(clippy::too_many_arguments)]
-pub fn test_bin_ql_prior(units: &[BinUnit], tp: &TestPlan, trend: bool, bbql: bool, drop_wald: bool, moderate: bool, disp_tol: f64, robust: bool, prior_rho: Option<&[f64]>, group: bool) -> TestResult {
+pub fn test_bin_ql_prior<U: Units + ?Sized>(units: &U, tp: &TestPlan, trend: bool, bbql: bool, drop_wald: bool, moderate: bool, disp_tol: f64, robust: bool, prior_rho: Option<&[f64]>, group: bool) -> TestResult {
     ql_core_rho(units, tp, trend, bbql, drop_wald, moderate, None, disp_tol, robust, prior_rho, group)
 }
 
@@ -799,7 +925,7 @@ pub fn test_bin_ql_prior(units: &[BinUnit], tp: &TestPlan, trend: bool, bbql: bo
 /// units: clean data give ν = ∞ and nothing changes); a sample whose residual lies beyond the scale gets the weight
 /// (ν + 1) / (ν + z²) (< 1) in that unit only, the units are fitted again with these weights (residual df = Σ weights − p) and the
 /// dispersion is moderated and tested as before. An outlying sample of one unit no longer pulls its effect nor inflates its dispersion.
-pub fn test_bin_ql_robust(units: &[BinUnit], tp: &TestPlan, trend: bool, bbql: bool, drop_wald: bool, moderate: bool, disp_tol: f64) -> TestResult {
+pub fn test_bin_ql_robust<U: Units + ?Sized>(units: &U, tp: &TestPlan, trend: bool, bbql: bool, drop_wald: bool, moderate: bool, disp_tol: f64) -> TestResult {
     ql_core(units, tp, trend, bbql, drop_wald, moderate, None, disp_tol, true)
 }
 
@@ -823,7 +949,7 @@ fn moderated(raw: &[BinRaw], trend: bool, moderate: bool, pool: Option<&[bool]>,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn ql_core(units: &[BinUnit], tp: &TestPlan, trend: bool, bbql: bool, drop_wald: bool, moderate: bool, pool: Option<&[bool]>, disp_tol: f64, robust: bool) -> TestResult {
+fn ql_core<U: Units + ?Sized>(units: &U, tp: &TestPlan, trend: bool, bbql: bool, drop_wald: bool, moderate: bool, pool: Option<&[bool]>, disp_tol: f64, robust: bool) -> TestResult {
     ql_core_rho(units, tp, trend, bbql, drop_wald, moderate, pool, disp_tol, robust, None, false)
 }
 
@@ -859,13 +985,13 @@ fn rho_with_prior(raw: &[BinRaw], trend_rho: &[f64], base: &[f64], ok: &dyn Fn(u
 }
 
 #[allow(clippy::too_many_arguments)]
-fn ql_core_rho(units: &[BinUnit], tp: &TestPlan, trend: bool, bbql: bool, drop_wald: bool, moderate: bool, pool: Option<&[bool]>, disp_tol: f64, robust: bool, prior_rho: Option<&[f64]>, group: bool) -> TestResult {
+fn ql_core_rho<U: Units + ?Sized>(units: &U, tp: &TestPlan, trend: bool, bbql: bool, drop_wald: bool, moderate: bool, pool: Option<&[bool]>, disp_tol: f64, robust: bool, prior_rho: Option<&[f64]>, group: bool) -> TestResult {
     if let Some(eps) = &tp.flip {
         return flip_core(units, tp, eps, trend, bbql, moderate);
     }
     let in_pool = |i: usize| pool.map_or(true, |m| m[i]);
-    let mut raw: Vec<BinRaw> = he_par::map(units, |u| bin_raw(u, tp, 0.0, false, drop_wald));
-    let mut rho = vec![0.0; units.len()];
+    let mut raw: Vec<BinRaw> = he_par::map_range(units.n(), |i| bin_raw(units.bin(i), tp, 0.0, false, drop_wald));
+    let mut rho = vec![0.0; units.n()];
     if bbql {
         let a: Vec<f64> = raw.iter().enumerate().map(|(i, r)| if r.ok && in_pool(i) { r.lmean } else { f64::NAN }).collect();
         let rh: Vec<f64> = raw.iter().enumerate().map(|(i, r)| if r.ok && in_pool(i) { r.rho_mom } else { f64::NAN }).collect();
@@ -881,7 +1007,7 @@ fn ql_core_rho(units: &[BinUnit], tp: &TestPlan, trend: bool, bbql: bool, drop_w
             let knots: Vec<String> = k.iter().map(|(x, y)| format!("{x:.1}:{y:.4}")).collect();
             eprintln!("bbql rho: {} units, rho q10 {:.4} median {:.4} q90 {:.4}; trend (lmean:rho) {}", v.len(), q(0.1), q(0.5), q(0.9), knots.join(" "));
         }
-        raw = he_par::map_range(units.len(), |i| if raw[i].ok { bin_raw(&units[i], tp, rho[i], false, drop_wald) } else { BinRaw::default() });
+        raw = he_par::map_range(units.n(), |i| if raw[i].ok { bin_raw(units.bin(i), tp, rho[i], false, drop_wald) } else { BinRaw::default() });
     }
     let ratio: Option<Vec<f64>> = if group && !robust { group_weights(units, tp, &mut raw, &rho, drop_wald) } else { None };
     let floor = 1.0; // [M-3j ④] also under bbql: sparse events otherwise get φ ≪ 1 and anti-conservative tests
@@ -910,8 +1036,8 @@ fn ql_core_rho(units: &[BinUnit], tp: &TestPlan, trend: bool, bbql: bool, drop_w
             eprintln!("robust: {} residuals, nu {:.2}, scale {:.3}", z.len(), t.nu, t.scale);
         }
         if t.nu.is_finite() {
-            raw = he_par::map_range(units.len(), |i| {
-                    let (u, r, p, rh) = (&units[i], &raw[i], post[i], rho[i]);
+            raw = he_par::map_range(units.n(), |i| {
+                    let (u, r, p, rh) = (units.bin(i), &raw[i], post[i], rho[i]);
                     if !r.ok || !p.is_finite() {
                         return r.clone();
                     }
@@ -964,38 +1090,39 @@ fn ql_core_rho(units: &[BinUnit], tp: &TestPlan, trend: bool, bbql: bool, drop_w
 /// coefficients b* = b0 + A^-1 X'(eps s) (A = X'WX). The test then reads b* as it reads a fit: the Wald (TREAT) or F of the tested
 /// columns at the moderated dispersion, the effect from the fitted cells at b*. Main effects stay in b0; each sample keeps its own
 /// variance; no unit is fitted again per flip but its null model.
-fn flip_core(units: &[BinUnit], tp: &TestPlan, eps: &[f64], trend: bool, bbql: bool, moderate: bool) -> TestResult {
+fn flip_core<U: Units + ?Sized>(units: &U, tp: &TestPlan, eps: &[f64], trend: bool, bbql: bool, moderate: bool) -> TestResult {
     let (full, red) = (&tp.full, &tp.red);
     let tested = tp.tested_cols();
     let keep: Vec<usize> = (0..full.p).filter(|k| !tested.contains(k)).collect();
     let pc = glm::pseudo();
-    let data = |u: &BinUnit| -> (Vec<f64>, Vec<f64>) {
+    let data = |u: Bin<'_>| -> (Vec<f64>, Vec<f64>) {
         let m = u.tot();
         if pc > 0.0 {
             (u.ijc.iter().zip(&m).map(|(&y, &t)| if t > 0.0 { y + pc } else { y }).collect(), m.iter().map(|&t| if t > 0.0 { t + 2.0 * pc } else { t }).collect())
         } else {
-            (u.ijc.clone(), m)
+            (u.ijc.to_vec(), m)
         }
     };
     let lmean = |m: &[f64]| (m.iter().sum::<f64>() / m.len() as f64).max(1e-3).ln();
     // the null fits: binomial for the rho trend, then at each unit's rho
-    let f0: Vec<Option<Fit>> = he_par::map(units, |u| {
+    let f0: Vec<Option<Fit>> = he_par::map_range(units.n(), |i| {
+        let u = units.bin(i);
         let (y, m) = data(u);
         glm::irls_w(&y, &m, u.off, red, 0.0, None)
     });
-    let mut rho = vec![0.0; units.len()];
+    let mut rho = vec![0.0; units.n()];
     let mut fits = f0;
     if bbql {
-        let a: Vec<f64> = units.iter().zip(&fits).map(|(u, f)| if f.is_some() { lmean(&u.tot()) } else { f64::NAN }).collect();
+        let a: Vec<f64> = (0..units.n()).map(|i| units.bin(i)).zip(&fits).map(|(u, f)| if f.is_some() { lmean(&u.tot()) } else { f64::NAN }).collect();
         let rh: Vec<f64> = fits.iter().map(|f| f.as_ref().map_or(f64::NAN, |f| f.rho_mom)).collect();
         let k = glm::bin_median_trend(&a, &rh);
         rho = a.iter().map(|&x| if x.is_finite() { glm::interp(&k, x).clamp(0.0, 0.99) } else { 0.0 }).collect();
-        fits = he_par::map_range(units.len(), |i| {
-            let (y, m) = data(&units[i]);
-            glm::irls_w(&y, &m, units[i].off, red, rho[i], None)
+        fits = he_par::map_range(units.n(), |i| {
+            let (y, m) = data(units.bin(i));
+            glm::irls_w(&y, &m, units.bin(i).off, red, rho[i], None)
         });
     }
-    let raw: Vec<BinRaw> = units.iter().zip(&fits).map(|(u, f)| match f {
+    let raw: Vec<BinRaw> = (0..units.n()).map(|i| units.bin(i)).zip(&fits).map(|(u, f)| match f {
         Some(f) if f.df > 0.0 => BinRaw { ok: true, phi: f.pearson / f.df, df: f.df - (full.p - red.p) as f64, lmean: lmean(&u.tot()), ..Default::default() },
         _ => BinRaw::default(),
     }).collect();
@@ -1003,15 +1130,15 @@ fn flip_core(units: &[BinUnit], tp: &TestPlan, eps: &[f64], trend: bool, bbql: b
     let q = tested.len();
     let meta = !tp.meta.is_empty();
     let none = || (TestOut { p: f64::NAN, ..Default::default() }, BinRaw::default());
-    let res: Vec<(TestOut, BinRaw)> = he_par::map_range(units.len(), |i| {
+    let res: Vec<(TestOut, BinRaw)> = he_par::map_range(units.n(), |i| {
         let (Some(f), r) = (&fits[i], &raw[i]) else { return none() };
         if !r.ok || !post[i].is_finite() || r.df <= 0.0 {
             return none();
         }
-        let (y, m) = data(&units[i]);
+        let (y, m) = data(units.bin(i));
         let n = m.len();
         let v = |j: usize| 1.0 + rho[i] * (m[j] - 1.0).max(0.0);
-        let pr: Vec<f64> = (0..n).map(|j| 1.0 / (1.0 + (-(red.row(j).iter().zip(&f.beta).map(|(a, b)| a * b).sum::<f64>() + units[i].off)).exp())).collect();
+        let pr: Vec<f64> = (0..n).map(|j| 1.0 / (1.0 + (-(red.row(j).iter().zip(&f.beta).map(|(a, b)| a * b).sum::<f64>() + units.bin(i).off)).exp())).collect();
         let w: Vec<f64> = (0..n).map(|j| m[j] * pr[j] * (1.0 - pr[j]) / v(j)).collect();
         let s: Vec<f64> = (0..n).map(|j| (y[j] - m[j] * pr[j]) / v(j)).collect();
         let xtwx = |d: &Dm| -> Vec<f64> {
@@ -1114,15 +1241,15 @@ fn meta_out(tp: &TestPlan, out: &mut [TestOut], raw: &[BinRaw], post: &[f64]) {
 /// [M-3k] Each group its own dispersion (`test_bin_ql_prior` `group`): phi_g per unit and group at the unit's rho, moderated per group
 /// over the units, then every unit fitted again with its samples weighted by 1 / their group's phi; returns phi_case / phi_control per
 /// unit. None unless the plan is two groups.
-fn group_weights(units: &[BinUnit], tp: &TestPlan, raw: &mut Vec<BinRaw>, rho: &[f64], drop_wald: bool) -> Option<Vec<f64>> {
+fn group_weights<U: Units + ?Sized>(units: &U, tp: &TestPlan, raw: &mut Vec<BinRaw>, rho: &[f64], drop_wald: bool) -> Option<Vec<f64>> {
     if tp.full.p != 2 {
         return None;
     }
     let case: Vec<bool> = (0..tp.full.n).map(|i| tp.full.row(i)[1] > 0.5).collect();
     let pc = glm::pseudo();
     // phi and df of each group per unit
-    let ph: Vec<[(f64, f64); 2]> = he_par::map_range(units.len(), |i| {
-            let (u, r, rt) = (&units[i], &raw[i], rho[i]);
+    let ph: Vec<[(f64, f64); 2]> = he_par::map_range(units.n(), |i| {
+            let (u, r, rt) = (units.bin(i), &raw[i], rho[i]);
             let mut out = [(f64::NAN, 0.0); 2];
             if !r.ok {
                 return out;
@@ -1163,8 +1290,8 @@ fn group_weights(units: &[BinUnit], tp: &TestPlan, raw: &mut Vec<BinRaw>, rho: &
         // a unit without its own phi in a group takes the group's prior level
         post[g] = p.iter().map(|&v| if v.is_finite() { v } else { s0.max(1e-3) }).collect();
     }
-    let refit: Vec<BinRaw> = he_par::map_range(units.len(), |k| {
-            let u = &units[k];
+    let refit: Vec<BinRaw> = he_par::map_range(units.n(), |k| {
+            let u = units.bin(k);
             if !raw[k].ok {
                 return raw[k].clone();
             }
@@ -1183,17 +1310,17 @@ fn group_weights(units: &[BinUnit], tp: &TestPlan, raw: &mut Vec<BinRaw>, rho: &
             if r.ok { r } else { raw[k].clone() }
         });
     *raw = refit;
-    Some((0..units.len()).map(|k| post[0][k] / post[1][k]).collect())
+    Some((0..units.n()).map(|k| post[0][k] / post[1][k]).collect())
 }
 
 /// Beta-binomial path: ρ per event, trended normal prior on logit ρ, MAP ρ̃, then LRT / Wald. [M-3i]
-pub fn test_bin_bb(units: &[BinUnit], tp: &TestPlan) -> TestResult {
-    let lr_hat: Vec<f64> = he_par::map(units, |u| glm::bb_rho(&u.ijc, &u.tot(), u.off, &tp.full, None));
-    let lmean: Vec<f64> = units.iter().map(|u| (u.tot().iter().sum::<f64>() / u.ijc.len() as f64).max(1e-3).ln()).collect();
+pub fn test_bin_bb<U: Units + ?Sized>(units: &U, tp: &TestPlan) -> TestResult {
+    let lr_hat: Vec<f64> = he_par::map_range(units.n(), |i| { let u = units.bin(i); glm::bb_rho(u.ijc, &u.tot(), u.off, &tp.full, None) });
+    let lmean: Vec<f64> = (0..units.n()).map(|i| { let u = units.bin(i); (u.tot().iter().sum::<f64>() / u.ijc.len() as f64).max(1e-3).ln() }).collect();
     let (trend, var) = prior_trend(&lmean, &lr_hat);
-    let out_raw: Vec<(BinRaw, f64)> = he_par::map_range(units.len(), |i| {
-            let u = &units[i];
-            let t = glm::bb_rho(&u.ijc, &u.tot(), u.off, &tp.full, Some((trend(lmean[i]), var)));
+    let out_raw: Vec<(BinRaw, f64)> = he_par::map_range(units.n(), |i| {
+            let u = units.bin(i);
+            let t = glm::bb_rho(u.ijc, &u.tot(), u.off, &tp.full, Some((trend(lmean[i]), var)));
             let rho = 1.0 / (1.0 + (-t).exp());
             (bin_raw(u, tp, rho, true, false), t)
         });

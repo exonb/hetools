@@ -303,7 +303,7 @@ impl Writer {
         self.out()?.flush()?;
         let m = self.manifest()?;
         let f = self.out.as_ref().ok_or_else(|| Error::new("writer finished"))?.get_ref();
-        let map = crate::map::Map::new(f).map_err(|e| Error::new(format!("map {}: {e}", self.tmp.display())))?;
+        let map = he_block::map::Map::new(f).map_err(|e| Error::new(format!("map {}: {e}", self.tmp.display())))?;
         Reader::live(map, m, self.pos)
     }
 
