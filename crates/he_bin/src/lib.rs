@@ -8,6 +8,12 @@
 //! by `put` when more than half of the file is dead). A file whose footer is not valid (a crash while appending) is started anew: it
 //! is a cache.
 //!
+//! The same file serves as a store of data that cannot be recomputed cheaply ([`Store::open_store`]): there a section is appended
+//! after the last TOC and footer instead of over them, so the file always ends in, or holds before its torn end, a valid footer; a
+//! file opened with a bad end is cut back to the last valid footer, and one without any is an error, never started anew. Readers
+//! of a store ([`Store::open_read`]) take no lock, so any number of processes read it while none writes; [`Store::read_parts`]
+//! reads chosen parts of a section (some samples of a large table).
+//!
 //! The bytes of a part are written and read by explicit codecs ([`Enc`] / [`Dec`]): little-endian fixed-width columns (`u8`, `u32`,
 //! `u64`, `i64`, `f32`, `f64`) each 8-byte aligned, and packed string columns (`he_hash::StrCol`: one buffer plus offsets). An
 //! algorithm writes its structure as a few such columns (`x__bin` / `bin__x`), so loading is a few memory copies, and the parts of a
@@ -206,12 +212,22 @@ impl Toc {
     }
 }
 
+/// How a file is used: a cache (a bad file is started anew), a store (appends keep the last footer, a bad end is cut back to it), or
+/// a store read by many processes (no lock, no writes).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Cache,
+    Store,
+    Read,
+}
+
 /// An open cache file. Reads run in parallel (each part through its own file handle); writes are serialised. One process at a time:
 /// the store holds `.<file name>.lock` beside the file (`he_out::lock`); file operations are retried while another program (a virus
 /// scanner, an indexer) holds the file for a moment.
 pub struct Store {
     path: PathBuf,
     toc: Mutex<Toc>,
+    mode: Mode,
     _guard: Option<he_out::lock::FileLock>,
 }
 
@@ -236,15 +252,54 @@ fn read_footer(f: &mut File) -> Result<Toc> {
     if &ft[16..] != FOOT {
         bail!("he_bin: no footer");
     }
+    toc_at(f, &ft, len)
+}
+
+/// The TOC of the footer `ft` that ends the first `len` bytes
+fn toc_at(f: &mut File, ft: &[u8], len: u64) -> Result<Toc> {
     let off = u64::from_le_bytes(ft[..8].try_into().unwrap());
     let n = u64::from_le_bytes(ft[8..16].try_into().unwrap());
-    if off < HEAD_LEN || off + n + FOOT_LEN != len {
+    if off < HEAD_LEN || off.checked_add(n).and_then(|x| x.checked_add(FOOT_LEN)) != Some(len) {
         bail!("he_bin: bad footer");
     }
     let mut b = vec![0u8; n as usize];
     f.seek(SeekFrom::Start(off))?;
     f.read_exact(&mut b)?;
     Toc::decode(&b, off)
+}
+
+/// The last valid footer of a file whose end is torn (a crash while a store appended): its TOC and where it ends
+fn recover(f: &mut File) -> Result<(Toc, u64)> {
+    const CHUNK: u64 = 1 << 20;
+    let len = f.metadata()?.len();
+    let mut h = [0u8; 16];
+    f.seek(SeekFrom::Start(0))?;
+    f.read_exact(&mut h)?;
+    if &h[..8] != HEAD {
+        bail!("he_bin: not a store file (or another version)");
+    }
+    // chunks from the end, each overlapping the next by a footer so that none is cut in two
+    let mut hi = len;
+    while hi > HEAD_LEN + FOOT_LEN {
+        let lo = hi.saturating_sub(CHUNK).max(HEAD_LEN);
+        let mut b = vec![0u8; (hi - lo) as usize];
+        f.seek(SeekFrom::Start(lo))?;
+        f.read_exact(&mut b)?;
+        for i in (0..b.len().saturating_sub(FOOT_LEN as usize - 1)).rev() {
+            let ft = &b[i..i + FOOT_LEN as usize];
+            if &ft[16..] == FOOT {
+                let end = lo + i as u64 + FOOT_LEN;
+                if let Ok(t) = toc_at(f, ft, end) {
+                    return Ok((t, end));
+                }
+            }
+        }
+        if lo == HEAD_LEN {
+            break;
+        }
+        hi = lo + FOOT_LEN - 1;
+    }
+    bail!("he_bin: no valid footer in the file")
 }
 
 impl Store {
@@ -285,7 +340,89 @@ impl Store {
                 t
             }
         };
-        Ok(Store { path: path.to_path_buf(), toc: Mutex::new(toc), _guard: guard })
+        Ok(Store { path: path.to_path_buf(), toc: Mutex::new(toc), mode: Mode::Cache, _guard: guard })
+    }
+
+    /// Open (or create) a store: data that is not a cache. Its lock as `open`; a file with a torn end is cut back to its last valid
+    /// footer (the sections of the interrupted write are lost, the others kept), one without any valid footer is an error.
+    pub fn open_store(path: &Path) -> Result<Store> {
+        use he_out::lock::{retry, FileLock, Got};
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))?;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let guard = match FileLock::try_new(&path.with_file_name(format!(".{name}.lock")))? {
+            Got::Locked(g) => Some(g),
+            Got::Busy => bail!("{}: in use by another run", path.display()),
+            Got::Unsupported => None,
+        };
+        let toc = match retry(|| OpenOptions::new().read(true).write(true).open(path)) {
+            Ok(mut f) => match read_footer(&mut f) {
+                Ok(t) => t,
+                Err(e) => {
+                    let (t, end) = recover(&mut f).with_context(|| format!("{}: {e:#}", path.display()))?;
+                    eprintln!("  [store] {}: {e:#}; cut back to the last valid footer ({end} bytes)", path.display());
+                    f.set_len(end)?;
+                    t
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let t = Toc { entries: Vec::new(), end: HEAD_LEN, live: 0 };
+                let mut f = io_ctx(retry(|| File::create(path)), "create", path)?;
+                let mut h = [0u8; 16];
+                h[..8].copy_from_slice(HEAD);
+                f.write_all(&h)?;
+                write_toc(&mut f, &t)?;
+                t
+            }
+            Err(e) => return io_ctx(Err(e), "open", path),
+        };
+        Ok(Store { path: path.to_path_buf(), toc: Mutex::new(toc), mode: Mode::Store, _guard: guard })
+    }
+
+    /// Open a store to read it: no lock (any number of readers while no one writes), never created or changed; a torn end is read
+    /// up to its last valid footer.
+    pub fn open_read(path: &Path) -> Result<Store> {
+        let mut f = io_ctx(he_out::lock::retry(|| File::open(path)), "open", path)?;
+        let toc = match read_footer(&mut f) {
+            Ok(t) => t,
+            Err(e) => recover(&mut f).with_context(|| format!("{}: {e:#}", path.display()))?.0,
+        };
+        Ok(Store { path: path.to_path_buf(), toc: Mutex::new(toc), mode: Mode::Read, _guard: None })
+    }
+
+    /// Fingerprint, schema and number of parts of section `name`
+    pub fn info(&self, name: &str) -> Option<(u64, u32, usize)> {
+        self.lock().entries.iter().find(|e| e.name == name).map(|e| (e.fp, e.schema, e.parts.len()))
+    }
+
+    /// Parts `idx` of section `name` (in that order, decoded in parallel): an error when the section is missing, has another schema or
+    /// a part does not decode (a store's data is not recomputed)
+    pub fn read_parts<T: Send>(&self, name: &str, schema: u32, idx: &[usize], dec: &(dyn Fn(usize, &mut Dec) -> Result<T> + Sync)) -> Result<Vec<T>> {
+        let parts = {
+            let t = self.lock();
+            let e = t.entries.iter().find(|e| e.name == name).ok_or_else(|| anyhow!("{}: no section {name}", self.path.display()))?;
+            if e.schema != schema {
+                bail!("{}: section {name} has schema {}, this program reads {schema}", self.path.display(), e.schema);
+            }
+            idx.iter().map(|&i| e.parts.get(i).copied().map(|p| (i, p)).ok_or_else(|| anyhow!("{}: section {name} has {} parts, not {}", self.path.display(), e.parts.len(), i + 1))).collect::<Result<Vec<_>>>()?
+        };
+        he_par::map(&parts, |&(i, (o, l))| {
+            let mut f = he_out::lock::retry(|| File::open(&self.path))?;
+            f.seek(SeekFrom::Start(o))?;
+            let mut b = vec![0u8; l as usize];
+            f.read_exact(&mut b)?;
+            dec(i, &mut Dec::new(&b)).with_context(|| format!("{}: section {name} part {i}", self.path.display()))
+        })
+        .into_iter()
+        .collect()
+    }
+
+    fn writable(&self) -> Result<()> {
+        if self.mode == Mode::Read {
+            bail!("{}: opened to read", self.path.display());
+        }
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -340,10 +477,13 @@ impl Store {
 
     /// Append section `name` (replacing a section of that name); `parts` = the encoded parts.
     pub fn put(&self, name: &str, fp: u64, schema: u32, parts: Vec<Enc>) -> Result<()> {
+        self.writable()?;
         let mut t = self.lock();
         let mut f = io_ctx(he_out::lock::retry(|| OpenOptions::new().read(true).write(true).open(&self.path)), "open", &self.path)?;
-        f.seek(SeekFrom::Start(t.end))?;
-        let mut at = t.end;
+        // a store keeps its last TOC and footer behind the new data (they stay valid until the new ones are written)
+        let start = if self.mode == Mode::Store { f.metadata()?.len() } else { t.end };
+        f.seek(SeekFrom::Start(start))?;
+        let mut at = start;
         let mut spans = Vec::with_capacity(parts.len());
         let mut w = std::io::BufWriter::with_capacity(1 << 20, &mut f);
         for p in parts {
@@ -380,6 +520,7 @@ impl Store {
 
     /// Drop the sections whose name starts with `prefix` (their space is reclaimed by the next compaction).
     pub fn remove_prefix(&self, prefix: &str) -> Result<usize> {
+        self.writable()?;
         let mut t = self.lock();
         let before = t.entries.len();
         let mut freed = 0;
@@ -394,6 +535,10 @@ impl Store {
         let n = before - t.entries.len();
         if n > 0 {
             let mut f = OpenOptions::new().read(true).write(true).open(&self.path)?;
+            if self.mode == Mode::Store {
+                // the new TOC behind the old one, which stays valid until it is written
+                t.end = f.metadata()?.len();
+            }
             write_toc(&mut f, &t)?;
         }
         Ok(n)
@@ -401,6 +546,7 @@ impl Store {
 
     /// Rewrite the file with the live sections only.
     pub fn compact(&self) -> Result<()> {
+        self.writable()?;
         let mut t = self.lock();
         compact_locked(&self.path, &mut t)
     }
@@ -490,6 +636,40 @@ mod tests {
         let x = s.get1("b", 2, 1, &dec).unwrap();
         assert_eq!((x.0, x.1, x.2.get(1).to_string()), (vec![9, 10], vec![0.5], "bc".to_string()));
         assert_eq!(s.remove_prefix("a").unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_survives_a_torn_append_and_reads_chosen_parts() {
+        let dir = std::env::temp_dir().join(format!("he_bin_store_{}", std::process::id()));
+        let path = dir.join("s.hbc");
+        let _ = std::fs::remove_file(&path);
+        let enc = |k: u32| {
+            let mut e = Enc::new();
+            e.u32s(&[k; 3]);
+            e
+        };
+        {
+            let s = Store::open_store(&path).unwrap();
+            s.put("a", 0, 1, (0..4).map(enc).collect()).unwrap();
+            s.put1("b", 0, 1, enc(9)).unwrap();
+            let r = Store::open_read(&path).unwrap();
+            assert_eq!(r.read_parts("a", 1, &[3, 1], &|i, d| Ok((i, d.u32s()?[0]))).unwrap(), vec![(3, 3), (1, 1)]);
+            assert!(r.read_parts("a", 2, &[0], &|_, d| d.u32s()).is_err() && r.put1("c", 0, 1, enc(1)).is_err());
+        }
+        // a write cut off after part of its data (and a torn footer-like tail)
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(&[7u8; 5000]).unwrap();
+        f.write_all(FOOT).unwrap();
+        drop(f);
+        assert_eq!(Store::open_read(&path).unwrap().names(), vec!["a".to_string(), "b".to_string()]);
+        let s = Store::open_store(&path).unwrap();
+        assert_eq!(s.info("a"), Some((0, 1, 4)));
+        s.put1("c", 0, 1, enc(5)).unwrap();
+        drop(s);
+        let r = Store::open_read(&path).unwrap();
+        assert_eq!(r.read_parts("c", 1, &[0], &|_, d| d.u32s()).unwrap(), vec![vec![5; 3]]);
+        assert_eq!(r.read_parts("b", 1, &[0], &|_, d| d.u32s()).unwrap(), vec![vec![9; 3]]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
