@@ -321,13 +321,7 @@ pub const SHAPE_KNOTS: [f64; 19] = [0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 
 /// Within each gene and sample the values, t and the hinge term are centred, so a gene's expression change is no part of the fit;
 /// a least-squares fit per sample for every candidate turning point, the one with the smallest residual over all samples kept.
 pub fn fit_position_shape(genes: &[(Vec<f64>, Vec<Vec<f64>>)], ns: usize) -> PosShape {
-    fit_shape_knots(genes, ns, &SHAPE_KNOTS)
-}
-
-/// `fit_position_shape` over the turning points `knots` (one: the shape of a fixed frame, e.g. a library's, every sample fitted
-/// on its own)
-pub fn fit_shape_knots(genes: &[(Vec<f64>, Vec<Vec<f64>>)], ns: usize, knots: &[f64]) -> PosShape {
-    let nk = knots.len();
+    let nk = SHAPE_KNOTS.len();
     // per knot, per sample: [s11, s12, s22, s1y, s2y, syy]
     let zero = || -> Vec<[f64; 6]> { vec![[0.0; 6]; nk * ns] };
     // genes in fixed runs of GENE_RUN, each run summed in gene order, the runs then summed in order: the same sums on every run and
@@ -346,7 +340,7 @@ pub fn fit_shape_knots(genes: &[(Vec<f64>, Vec<Vec<f64>>)], ns: usize, knots: &[
                     r.iter().map(|x| x - rm).collect()
                 })
                 .collect();
-            for (k, &b) in knots.iter().enumerate() {
+            for (k, &b) in SHAPE_KNOTS.iter().enumerate() {
                 let h: Vec<f64> = t.iter().map(|x| (x - b).max(0.0)).collect();
                 let hm = h.iter().sum::<f64>() / m;
                 for s in 0..ns {
@@ -398,6 +392,6 @@ pub fn fit_shape_knots(genes: &[(Vec<f64>, Vec<Vec<f64>>)], ns: usize, knots: &[
             best_sse = sse;
         }
     }
-    PosShape { b: knots[best], beta: (0..ns).map(|s| solve(&acc[best * ns + s]).0).collect(), n_genes, sse: (sse0, line, best_sse) }
+    PosShape { b: SHAPE_KNOTS[best], beta: (0..ns).map(|s| solve(&acc[best * ns + s]).0).collect(), n_genes, sse: (sse0, line, best_sse) }
 }
 
