@@ -218,6 +218,15 @@ name = "he_schema"
 version = "0.1.0"
 
 [[package]]
+name = "he_sra"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "he_par",
+ "he_zip",
+]
+
+[[package]]
 name = "he_stats"
 version = "0.1.0"
 dependencies = [
