@@ -73,8 +73,9 @@ impl Pool {
         (0..n).step_by(size).map(|a| a..(a + size).min(n)).collect()
     }
     /// `f(0) .. f(k - 1)` on the pool, in no order: one runner task per thread (at most `k`), each taking the next index from a
-    /// shared counter until none is left; a caller that is a thread of the pool runs one itself. The indices are handed out without
-    /// the queue: a loop of many short pieces costs one queued task per thread, not one per piece. The call returns once every
+    /// shared counter until none is left; the caller takes indices as well, also a thread outside the pool (its work goes on at once
+    /// while the runners may wait behind long tasks). The indices are handed out without the queue: a loop of many short pieces
+    /// costs one queued task per thread, not one per piece. The call returns once every
     /// index is done, not once every runner has run: a runner that a thread takes up late, when the indices are gone, costs the
     /// caller nothing (with work smaller than the pool, the threads that arrive in time do it all).
     pub fn claim(&self, k: usize, f: impl Fn(usize) + Sync) {
@@ -117,9 +118,7 @@ impl Pool {
                 move || run(&st, k, fp, &pool)
             }),
         );
-        if inline {
-            run(&st, k, fp, self);
-        }
+        run(&st, k, fp, self);
         self.help_until(|| st.done.load(Ordering::Acquire) == k);
         let panicked = st.panic.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(p) = panicked {

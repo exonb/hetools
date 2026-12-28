@@ -5,6 +5,7 @@
 //! Ids are deterministic (the same batches give the same ids, whatever the thread count): the new keys of a batch get the
 //! next ids shard by shard, in first-seen order inside a shard. They are dense, but not in first-seen order over the batch.
 use crate::{AHashMap, Build};
+use std::borrow::Borrow;
 use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -45,7 +46,7 @@ impl<K> Default for ShardInterner<K> {
     }
 }
 
-impl<K: Hash + Eq + Clone + Send + Sync> ShardInterner<K> {
+impl<K: Hash + Eq + Send> ShardInterner<K> {
     pub fn new() -> Self {
         Self::default()
     }
@@ -61,8 +62,13 @@ impl<K: Hash + Eq + Clone + Send + Sync> ShardInterner<K> {
         self.shards.iter_mut().for_each(|s| *s = Shard::default());
         self.len = 0;
     }
-    /// Interns one batch. A new key is stored as a clone. Panics past 2^31 distinct keys.
-    pub fn intern(&mut self, keys: &[Option<K>]) -> Batch {
+    /// Interns one batch of borrowed keys (`&[u8]` for `Box<[u8]>`, `&str` for `Box<str>` ...): only a key new to the
+    /// interner is made into a `K`, the batch itself needs no allocation per key. Panics past 2^31 distinct keys.
+    pub fn intern<Q>(&mut self, keys: &[Option<&Q>]) -> Batch
+    where
+        Q: ?Sized + Hash + Eq + Sync,
+        K: Borrow<Q> + for<'a> From<&'a Q>,
+    {
         assert!(self.len + keys.len() < NEW as usize, "ShardInterner: too many distinct keys");
         assert!(keys.len() < u32::MAX as usize, "ShardInterner: batch too large");
         // shard from bits 40..: the tables themselves use the low bits and the top 7
@@ -76,7 +82,7 @@ impl<K: Hash + Eq + Clone + Send + Sync> ShardInterner<K> {
             }
             b
         });
-        let key = |p: u32| keys[p as usize].as_ref().unwrap();
+        let key = |p: u32| keys[p as usize].unwrap();
         let ids: Vec<AtomicU32> = (0..keys.len()).map(|_| AtomicU32::new(u32::MAX)).collect();
         let mut sh: Vec<(usize, &mut Shard<K>)> = self.shards.iter_mut().enumerate().collect();
         he_par::for_each_mut(&mut sh, |(s, d)| {
@@ -89,7 +95,7 @@ impl<K: Hash + Eq + Clone + Send + Sync> ShardInterner<K> {
                     Some(&v) => d.fix.push((p, v & !NEW)),
                     None => {
                         let j = d.new.len() as u32;
-                        d.map.insert(k.clone(), j | NEW);
+                        d.map.insert(K::from(k), j | NEW);
                         d.new.push(p);
                         d.fix.push((p, j));
                     }
