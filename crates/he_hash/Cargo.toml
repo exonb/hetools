@@ -9,3 +9,8 @@ description = "Fast fixed hash maps and sets (Fx-style hasher, no random seed: t
 workspace = true
 
 [dependencies]
+he_par = { workspace = true, optional = true }
+
+[features]
+# ShardInterner: a dictionary filled in parallel batches (threads: not for wasm)
+par = ["dep:he_par"]

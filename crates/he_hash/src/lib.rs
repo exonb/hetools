@@ -2,10 +2,15 @@
 //! word-at-a-time multiply of rustc's FxHasher, finished by a mixing step so that every bit of the result depends on the input).
 //! No random seed: iteration order is the same on every build and platform. Not for untrusted keys (no DoS resistance).
 //! [`Md5`]: the MD5 of a stream, for file identities that `md5sum` can check.
+//! [`ShardInterner`] (feature `par`): dense ids for keys interned in parallel batches.
 pub mod md5;
 pub mod pool;
 pub use md5::{md5_hex, Md5};
 pub use pool::{Interner, StrCol};
+#[cfg(feature = "par")]
+pub mod shard;
+#[cfg(feature = "par")]
+pub use shard::ShardInterner;
 
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
