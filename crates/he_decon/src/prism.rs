@@ -11,12 +11,14 @@
 //! each type in all samples; then θ again on φ̃. The factor is shared by the types, so it cannot move the fractions by
 //! itself: it removes the part of the mismatch every type shares.
 //!
-//! State genes: a gene whose bulk level the fitted mixture misses by more than `state_fold` (log2) in some sample, with
-//! enough reads, is a cell state or a cell type the reference does not hold (a fetal program, a tumour, a metabolic switch).
-//! Left in, its reads go to whichever type carries a trace of it and move that type's share. Such genes are dropped from
-//! every sample (the same genes for all, so groups stay comparable) and the fit repeated until no gene is left out; their
-//! reads beyond the mixture's prediction are reported per sample as `unexplained`; the fractions are those of the explained
-//! reads.
+//! State genes: a gene whose bulk level the fitted mixture misses by more than `state_fold` (log2), with enough reads, is a cell
+//! state or a cell type the reference does not hold (a fetal program, a tumour, a metabolic switch). Left in, its reads go to
+//! whichever type carries a trace of it and move that type's share. A gene missed so in at least `state_share` of the samples
+//! (at least one) is the set's: dropped from every sample (the same genes for all, so groups stay comparable) and the fit
+//! repeated until no gene is left out; their reads beyond the mixture's prediction are reported per sample as `unexplained`.
+//! A gene only a few samples miss stays: dropping it from all for one outlier lets the dropped set grow with the number of
+//! samples until the fit is hollow (540 mixed bulk samples: half the genes gone); what a sample alone misses is its own state,
+//! reported as `own_state`. The fractions are those of the explained reads.
 //!
 //! The Z of the last pass is the expression of every gene inside every type in each bulk sample (`expr/<type>.csv`).
 //! The fractions are RNA (read) shares; cell shares with the RNA per cell of the reference.
@@ -37,11 +39,13 @@ pub struct PrismOpts {
     pub state_fold: f64,
     /// reads (observed or fitted) a sample needs for its miss to count
     pub state_reads: f64,
+    /// a gene is the set's state gene when at least this share of the samples (at least one) miss it
+    pub state_share: f64,
 }
 
 impl Default for PrismOpts {
     fn default() -> Self {
-        PrismOpts { sigma: 2.0, tol: 1e-8, max_iter: 5000, expr: false, pseudo: 1e-8, state_fold: 3.0, state_reads: 20.0 }
+        PrismOpts { sigma: 2.0, tol: 1e-8, max_iter: 5000, expr: false, pseudo: 1e-8, state_fold: 3.0, state_reads: 20.0, state_share: 0.05 }
     }
 }
 
@@ -265,26 +269,26 @@ pub fn run(p: &Prepared, o: &PrismOpts) -> Result<Decon> {
         if o.state_fold <= 0.0 || dropped.len() > ng / 2 {
             break (th, phi, nzs);
         }
-        // the worst miss of every kept gene over the samples (the samples' kept reads summed once)
+        // every kept gene: the samples that miss it by more than the fold, and the worst miss (the samples' kept reads summed once)
         let tot: Vec<f64> = nzs.iter().map(|nz| nz.iter().map(|v| v.1).sum()).collect();
-        let miss: Vec<f64> = he_par::map_range(ng, |g| {
+        let need = ((o.state_share * nzs.len() as f64).ceil() as usize).max(1);
+        let miss: Vec<(usize, f64)> = he_par::map_range(ng, |g| {
             if !keep[g] {
-                return 0.0;
+                return (0, 0.0);
             }
             let row = &phi[g * k..(g + 1) * k];
-            (0..nzs.len())
-                .map(|i| {
-                    let f = tot[i] * row.iter().zip(&th[i]).map(|(a, b)| a * b).sum::<f64>();
-                    let x = p.bulk_counts[i][g];
-                    if x.max(f) < o.state_reads { 0.0 } else { ((x + 1.0) / (f + 1.0)).log2().abs() }
-                })
-                .fold(0.0, f64::max)
+            (0..nzs.len()).fold((0, 0.0_f64), |(n, w), i| {
+                let f = tot[i] * row.iter().zip(&th[i]).map(|(a, b)| a * b).sum::<f64>();
+                let x = p.bulk_counts[i][g];
+                let m = if x.max(f) < o.state_reads { 0.0 } else { ((x + 1.0) / (f + 1.0)).log2().abs() };
+                (n + (m > o.state_fold) as usize, w.max(m))
+            })
         });
-        let new: Vec<(usize, f64)> = miss.iter().enumerate().filter(|(_, &m)| m > o.state_fold).map(|(g, &m)| (g, m)).collect();
+        let new: Vec<(usize, f64)> = miss.iter().enumerate().filter(|(_, m)| m.0 >= need).map(|(g, m)| (g, m.1)).collect();
         if new.is_empty() {
             break (th, phi, nzs);
         }
-        log.push(format!("prism: {} state genes the fit misses by more than 2^{} left out, refit", new.len(), o.state_fold));
+        log.push(format!("prism: {} state genes the fit misses by more than 2^{} in at least {need} samples left out, refit", new.len(), o.state_fold));
         for &(g, _) in &new {
             keep[g] = false;
         }
@@ -307,6 +311,20 @@ pub fn run(p: &Prepared, o: &PrismOpts) -> Result<Decon> {
             dropped.iter().map(|&(g, _)| (c[g] - tot * base[g * k..(g + 1) * k].iter().zip(&th[i]).map(|(a, b)| a * b).sum::<f64>()).max(0.0)).sum::<f64>() / tot
         })
         .collect();
+    // a sample's own states: the reads beyond the fit on kept genes it misses by more than the fold
+    let own_state: Vec<f64> = he_par::map_range(nzs.len(), |i| {
+        let c = &p.bulk_counts[i];
+        let n: f64 = nzs[i].iter().map(|v| v.1).sum::<f64>().max(1e-300);
+        (0..ng)
+            .filter(|&g| keep[g])
+            .map(|g| {
+                let f = n * phi[g * k..(g + 1) * k].iter().zip(&th[i]).map(|(a, b)| a * b).sum::<f64>();
+                let m = if c[g].max(f) < o.state_reads { 0.0 } else { ((c[g] + 1.0) / (f + 1.0)).log2().abs() };
+                if m > o.state_fold { (c[g] - f).max(0.0) } else { 0.0 }
+            })
+            .sum::<f64>()
+            / n
+    });
     if !dropped.is_empty() {
         let mut u = unexplained.clone();
         u.sort_by(f64::total_cmp);
@@ -331,6 +349,7 @@ pub fn run(p: &Prepared, o: &PrismOpts) -> Result<Decon> {
         markers: vec![],
         unstable: dropped,
         unexplained,
+        own_state,
         expr,
         log,
     })

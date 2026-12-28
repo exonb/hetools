@@ -317,6 +317,9 @@ pub struct Decon {
     pub unstable: Vec<(usize, f64)>,
     /// share of every sample's reads on the dropped state genes (prism), NaN where the method has none
     pub unexplained: Vec<f64>,
+    /// share of every sample's reads beyond the fit on kept genes only this sample (or too few samples to drop them) misses by more
+    /// than the state fold: its own states (an infiltrate, a sampling site), marked, not dropped (prism); NaN otherwise
+    pub own_state: Vec<f64>,
     /// per type, per sample: the counts of every prepared gene the fit gives to the type (prism)
     pub expr: Option<Vec<Vec<Vec<f64>>>>,
     pub log: Vec<String>,
@@ -382,6 +385,7 @@ pub fn run_nnls(p: &Prepared, o: &Opts) -> Result<Decon> {
         markers: mk,
         unstable: vec![],
         unexplained: vec![f64::NAN; p.samples.len()],
+        own_state: vec![f64::NAN; p.samples.len()],
         expr: None,
         log,
     })
@@ -408,10 +412,10 @@ fn num(v: f64, prec: usize) -> String {
 }
 
 fn frac_table(d: &Decon, f: &[Vec<f64>]) -> String {
-    let mut s = format!("sample,{},scale,r,resid,unexplained\n", d.types.join(","));
+    let mut s = format!("sample,{},scale,r,resid,unexplained,own_state\n", d.types.join(","));
     for i in 0..d.samples.len() {
         let v: Vec<String> = f[i].iter().map(|x| num(*x, 5)).collect();
-        let _ = writeln!(s, "{},{},{},{},{},{}", d.samples[i], v.join(","), num(d.scale[i], 4), num(d.r[i], 4), num(d.resid[i], 4), num(d.unexplained[i], 4));
+        let _ = writeln!(s, "{},{},{},{},{},{},{}", d.samples[i], v.join(","), num(d.scale[i], 4), num(d.r[i], 4), num(d.resid[i], 4), num(d.unexplained[i], 4), num(d.own_state[i], 4));
     }
     s
 }
