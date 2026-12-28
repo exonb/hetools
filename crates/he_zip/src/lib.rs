@@ -4,7 +4,8 @@
 //! Defaults first: every function has a plain form with the default level; the `_with` forms take a [`Level`].
 //!
 //! - memory: [`gzip`] / [`gunzip`], [`bgzf`], [`zlib`] / [`unzlib`], [`deflate`] / [`inflate`] (raw), [`crc32`]
-//! - files and streams: [`open`] / [`reader`] read gzip (one member or many) or plain bytes, found by the content;
+//! - files and streams: [`open`] / [`reader`] read gzip (one member or many; a stream of complete members is complete, a BGZF
+//!   end-of-file marker is not required) or plain bytes, found by the content;
 //!   [`create`] writes gzip when the path ends in `.gz`, plain bytes otherwise; [`writer`] writes gzip into any sink.
 //!   Readers and writers are buffered: no `BufReader` / `BufWriter` around them.
 //!
@@ -108,6 +109,10 @@ mod tests {
         assert_eq!(chunks(&b).unwrap().flat_map(|c| c.unwrap().to_vec()).collect::<Vec<u8>>(), raw);
         std::fs::write(&b, &bz[..bz.len() - 28]).unwrap();
         assert!(chunks(&b).unwrap().any(|c| c.is_err()));
+        // ... while a gzip reader takes it (BGZF FASTQ without the marker)
+        let mut back = Vec::new();
+        open(&b).unwrap().read_to_end(&mut back).unwrap();
+        assert_eq!(back, raw);
         // a cut file: an error, not a short read
         std::fs::write(&p, &z[..z.len() - 100]).unwrap();
         assert!(open(&p).unwrap().read_to_end(&mut Vec::new()).is_err());

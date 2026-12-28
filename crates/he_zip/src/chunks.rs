@@ -48,7 +48,7 @@ pub fn chunks_with<T: Default + Send + 'static>(path: impl AsRef<Path>, bytes: u
     let f = File::open(p).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", p.display())))?;
     let pool = he_par::global();
     let (group, q) = (pool.group(), Queue::default());
-    let sh = start(f, bytes, 2 * pool.width() + 2, Arc::new(look), &group, Sink::Queue(q.clone()));
+    let sh = start(f, bytes, 2 * pool.width() + 2, true, Arc::new(look), &group, Sink::Queue(q.clone()));
     Ok(Chunks { group, q, sh })
 }
 
@@ -64,7 +64,7 @@ pub fn chunks_to<T: Default + Send + 'static>(
 ) -> io::Result<()> {
     let p = path.as_ref();
     let f = File::open(p).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", p.display())))?;
-    start(f, bytes, 2 * group.pool().width() + 2, Arc::new(look), group, Sink::On(Arc::new(on)));
+    start(f, bytes, 2 * group.pool().width() + 2, true, Arc::new(look), group, Sink::On(Arc::new(on)));
     Ok(())
 }
 
@@ -88,9 +88,10 @@ enum Sink<T> {
 struct Src<R> {
     r: BufReader<R>,
     idx: u64,
-    /// BGZF members seen, the last one the end-of-file marker
+    /// BGZF members seen, the last one the end-of-file marker; whether a BGZF input must end with it (BAM)
     bgzf: bool,
     last_eof: bool,
+    need_eof: bool,
 }
 
 enum Msg<T> {
@@ -108,22 +109,23 @@ struct Order<T> {
 type OrderStage<T> = Ordered<Order<T>, Msg<T>>;
 
 /// The pipeline over `r` on `group`: chunks of about `bytes` inflated (0 = the default), `inflight` at most between reading and
-/// their drop.
-fn start<R: Read + Send + 'static, T: Default + Send + 'static>(r: R, bytes: usize, inflight: usize, look: Look<T>, group: &Group, sink: Sink<T>) -> Arc<Shared> {
+/// their drop; `need_eof`: a BGZF input without its end-of-file marker is an error.
+fn start<R: Read + Send + 'static, T: Default + Send + 'static>(r: R, bytes: usize, inflight: usize, need_eof: bool, look: Look<T>, group: &Group, sink: Sink<T>) -> Arc<Shared> {
     let inflight = inflight.max(2);
     let bytes = if bytes == 0 { DEFAULT_BYTES } else { bytes };
     let sh = Arc::new(Shared { stop: AtomicBool::new(false), spare: Mutex::new(Vec::new()), keep: inflight + 2, bytes });
     let order: OrderStage<T> = Ordered::new(group, ORDER, "zip-order", Order { seq: 0, done: false, sink, sh: sh.clone() }, order);
-    let src = Arc::new(Mutex::new(Src { r: BufReader::with_capacity(1 << 20, r), idx: 0, bgzf: false, last_eof: false }));
+    let src = Arc::new(Mutex::new(Src { r: BufReader::with_capacity(1 << 20, r), idx: 0, bgzf: false, last_eof: false, need_eof }));
     read_next(group, src, order, Budget::new(inflight as u64), sh.clone(), look);
     sh
 }
 
-/// `chunks` over any input, with `inflight` chunks at most
+/// `chunks` over any input, with `inflight` chunks at most; gzip's rule for its end: complete members, a BGZF end-of-file
+/// marker not required (BGZF FASTQ of some sequencers has none)
 pub(crate) fn pull<R: Read + Send + 'static>(r: R, bytes: usize, inflight: usize) -> Chunks<()> {
     let group = he_par::global().group();
     let q = Queue::default();
-    let sh = start(r, bytes, inflight, Arc::new(|_: &mut (), _: &[u8], _: bool| ()), &group, Sink::Queue(q.clone()));
+    let sh = start(r, bytes, inflight, false, Arc::new(|_: &mut (), _: &[u8], _: bool| ()), &group, Sink::Queue(q.clone()));
     Chunks { group, q, sh }
 }
 
@@ -158,7 +160,7 @@ fn read_part<R: Read + Send + 'static, T: Default + Send + 'static>(group: &Grou
                 ms.push(m);
             }
             Ok(None) => {
-                end = Some((s.bgzf && !s.last_eof).then(|| bad("BGZF truncated: no end-of-file marker")));
+                end = Some((s.need_eof && s.bgzf && !s.last_eof).then(|| bad("BGZF truncated: no end-of-file marker")));
                 break;
             }
             Err(e) => {

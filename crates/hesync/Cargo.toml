@@ -1,0 +1,14 @@
+[package]
+name = "hesync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "One-way, list-driven mirror of data files from a slow share to a local disk: a plan first, atomic copies, never deletes, never writes the source"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+he_yml = { workspace = true }
+he_csv = { workspace = true }
