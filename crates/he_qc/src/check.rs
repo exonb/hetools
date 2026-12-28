@@ -83,11 +83,14 @@ pub fn null_used(test: &str, rank: usize, why: &str) -> Finding {
 
 /// Whether a test's units are ranked and called by the clfdr (given their own behaviour under the permutations) or fall back to the
 /// lfdr: `sets` permutations of the `least` it needs, `kept` = the part of the real difference the permuted groups keep (NaN: not
-/// known, a model test), at most `most`; `even`: the permutations pass.
-pub fn conditional(test: &str, sets: usize, least: usize, kept: f64, most: f64, even: bool) -> Finding {
+/// known, a model test), at most `most`; `even`: the permutations pass; `taken_out`: a permuted test is read with the real one taken
+/// out (`he_fdr::cond`, a contrast's splits), so one that keeps more passes too.
+pub fn conditional(test: &str, sets: usize, least: usize, kept: f64, most: f64, even: bool, taken_out: bool) -> Finding {
     let back = "ranked and called by the lfdr instead (clfdr = lfdr): a unit that is unstable under permuted labels is not told from a quiet one of the same p";
     let (level, note) = if sets < least {
         (Level::Warn, format!("{sets} permutations, the clfdr needs {least}: {back}"))
+    } else if !even && taken_out {
+        (Level::Pass, format!("clfdr from {sets} permutations; they keep {:.0}% of the real difference, read with it taken out", kept * 100.0))
     } else if !even && kept.is_finite() {
         (Level::Warn, format!("the permuted groups keep {:.0}% of the real difference (at most {:.0}% for the clfdr): {back}; more samples per group help (4 v 4 keeps none)", kept * 100.0, most * 100.0))
     } else if !even {

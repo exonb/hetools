@@ -92,6 +92,9 @@ pub struct Curve {
     pub even: bool,
     /// permutations: sample positions (contrast columns, experiment samples first) of the permuted experiment group
     pub splits: Vec<Vec<usize>>,
+    /// per permutation the correlation of its contrast with the real one (`kept_corr`): the clfdr reads a permuted test with the real one
+    /// taken out (`crate::cond`); empty: not a contrast's splits
+    pub kappa: Vec<f64>,
     /// per permutation and nominal cut-off (ALPHAS): the calls of the permuted contrast at its own rule, q < alpha and the |dPSI| rule of the curve
     pub perm_q: Vec<Vec<usize>>,
     /// per permutation and nominal cut-off: the calls at p <= the p_cut of the real calls (the counts the curve averages)
@@ -541,10 +544,26 @@ pub fn kept(splits: &[Vec<usize>], n1: usize, n2: usize) -> f64 {
     splits.iter().map(|s| s.iter().filter(|&&i| i < n1).count() as f64).map(|k| (k / n1 as f64 - (n1 as f64 - k) / n2 as f64).abs()).fold(0.0, f64::max)
 }
 
+/// Per split the correlation of its contrast with the real one (signed): `n1` experiment samples first, `n2` control, the split the
+/// positions of its experiment group. With the same variance in every sample it is also the share of the real difference the split
+/// keeps (`kept`, signed): 0 for 4 v 4, +-1/3 for 3 v 3.
+pub fn kept_corr(splits: &[Vec<usize>], n1: usize, n2: usize) -> Vec<f64> {
+    let (a1, a2) = (n1 as f64, n2 as f64);
+    let norm = 1.0 / a1 + 1.0 / a2;
+    splits
+        .iter()
+        .map(|s| {
+            let a = s.iter().filter(|&&i| i < n1).count() as f64;
+            // experiment samples kept in the experiment group, moved out; control samples moved in, kept out
+            (a / (a1 * a1) - 2.0 * (a1 - a) / (a1 * a2) + (a2 - a1 + a) / (a2 * a2)) / norm
+        })
+        .collect()
+}
+
 /// The permutations of a contrast (sample positions of the permuted experiment group, experiment samples first) and how balanced they are.
 pub fn splits_of(n1: usize, n2: usize, p: &Params) -> Curve {
     let (splits, available, balanced) = choose_splits(n1, n2, p.perm, p.seed);
-    Curve { rows: Vec::new(), n_perm: splits.len(), n_available: available, balanced, even: kept(&splits, n1, n2) <= MAX_KEPT + 1e-9, splits, ..Default::default() }
+    Curve { rows: Vec::new(), n_perm: splits.len(), n_available: available, balanced, even: kept(&splits, n1, n2) <= MAX_KEPT + 1e-9, kappa: kept_corr(&splits, n1, n2), splits, ..Default::default() }
 }
 
 /// The curve of one |dPSI| rule from the real and permuted units; `splits` gives the permutations.
@@ -568,7 +587,7 @@ pub fn curve_of(real: &[Unit], null: &[Vec<Unit>], splits: &Curve, rule: Rule) -
             )
         },
     );
-    Curve { rows, n_perm: splits.n_perm, n_available: splits.n_available, balanced: splits.balanced, even: splits.even, splits: splits.splits.clone(), perm_q, perm_p, rows_p, rows_n, hist, units, by_kind, lfdr }
+    Curve { rows, n_perm: splits.n_perm, n_available: splits.n_available, balanced: splits.balanced, even: splits.even, splits: splits.splits.clone(), kappa: splits.kappa.clone(), perm_q, perm_p, rows_p, rows_n, hist, units, by_kind, lfdr }
 }
 
 /// The curves of both rules (`rules(min_dpsi)`: own, fixed).
@@ -606,6 +625,7 @@ pub fn sum_curve(fams: &[&Curve], real: &[&[Unit]], null: &[Vec<Vec<Unit>>], spl
         balanced: splits.balanced,
         even: splits.even,
         splits: splits.splits.clone(),
+        kappa: splits.kappa.clone(),
         perm_q: sum(&|f| &f.perm_q),
         perm_p: sum(&|f| &f.perm_p),
         rows_p: rows_by_p(&real_all, &null_all, rule),

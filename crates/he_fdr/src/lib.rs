@@ -20,7 +20,7 @@ pub mod out;
 pub mod posterior;
 pub mod empirical;
 
-pub use curve::{choose_splits, curve_of, curves_of, nlp_bin, rules, splits_of, strata_perms, sum_curve, write_both, Curve, CurveRow, Rule, Unit, ALPHAS, NLP_BIN, NLP_BINS};
+pub use curve::{choose_splits, curve_of, curves_of, kept_corr, nlp_bin, rules, splits_of, strata_perms, sum_curve, write_both, Curve, CurveRow, Rule, Unit, ALPHAS, NLP_BIN, NLP_BINS};
 pub use cond::{stratify, Pos, Stability, POS_NONE};
 pub use posterior::Lfdr;
 

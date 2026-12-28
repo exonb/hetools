@@ -12,10 +12,15 @@
 //!   a unit between two knots counts in both curves by its distance to them (`Unit::pos`) and reads its lfdr between them. A curve is
 //!   shrunk to the fold's curve of all units by `SHRINK` real units.
 //!
-//! Only with even permutations (`Curve::even`: 4 v 4 swaps two samples of each group, the real difference cancels; 5 v 5 keeps a fifth). A
-//! less even split keeps more of it (3 v 3: a third), so a unit with a real change also gives small p under the permuted labels and would be
-//! taken for an unstable one. Both halves of the permutations agree on it: more shrinkage does not help. Such a design reads the marginal
-//! lfdr.
+//! A split that is not even keeps part of the real difference (3 v 3: a third), so a unit with a real change also gives small p under the
+//! permuted labels and would be taken for an unstable one. Given the correlation of each split's contrast with the real one (`kappa`,
+//! `curve::kept_corr`), a permuted test is read with the real one taken out: z' = (z - kappa z_real) / sqrt(1 - kappa^2), the z signed by
+//! the unit's dPSI. Under no change z' is the permuted z of an even split; a real change no longer leaks into it, and neither does the
+//! noise the two contrasts share. Without `kappa`, a design whose splits are not even (`Curve::even`) reads the marginal lfdr.
+//!
+//! - Reliability: the stability is a median of a few permuted p, noisy when the permutations are few (3 v 3: four or five per fold). The
+//!   rank correlation of the two folds' places (`reliability`, rho) measures it, and every knot's curve is rho of its own and 1 - rho of
+//!   the fold's curve of all units: a stability the folds do not agree on moves the lfdr only as far as it is reproduced.
 //!
 //! The curve of all units (`Lfdr::at`) stays as it was: the marginal lfdr.
 use crate::{Rule, Unit};
@@ -90,14 +95,57 @@ fn key(i: usize, u: &Unit) -> usize {
     if u.id == crate::locate::NONE { i } else { u.id as usize }
 }
 
-/// The stability of the units (`Stable`) from the null sets; None with fewer than `MIN_SETS`.
-pub fn stability(null: &[Vec<Unit>], ids: usize, st: Stability) -> Option<Stable> {
-    (null.len() >= MIN_SETS).then(|| {
+/// most |kappa| a split may have to be read with the real test taken out (its z' has sd sqrt(1 - kappa^2) of the noise left)
+pub const MAX_KAPPA: f64 = 0.5;
+
+/// the signed z of a unit's test: its p two-sided, the sign of its dPSI (NaN without one)
+fn z_of(u: &Unit) -> f64 {
+    let d = if u.dpsi.is_finite() && u.dpsi != 0.0 { u.dpsi } else { u.raw };
+    let p = u.rank_value();
+    if p.is_nan() || !d.is_finite() || d == 0.0 {
+        return f64::NAN;
+    }
+    let n = he_math::distribution::Normal::new(0.0, 1.0).expect("standard normal");
+    use he_math::distribution::ContinuousCDF;
+    n.inverse_cdf(1.0 - 0.5 * p.clamp(1e-300, 1.0)) * d.signum()
+}
+
+/// -log10 p of z (two-sided)
+fn nlp_z(z: f64) -> f32 {
+    use he_math::distribution::ContinuousCDF;
+    let p = 2.0 * he_math::distribution::Normal::new(0.0, 1.0).expect("standard normal").sf(z.abs());
+    (-p.clamp(1e-300, 1.0).log10()).max(0.0) as f32
+}
+
+/// The stability of the units (`Stable`) from the null sets; None with fewer than `MIN_SETS`. `kappa` (one per set, or empty): read each
+/// permuted test with the real one taken out (`real`, the real units); a set beyond `MAX_KAPPA` holds no unit.
+pub fn stability(real: &[Unit], null: &[Vec<Unit>], kappa: &[f64], ids: usize, st: Stability) -> Option<Stable> {
+    let zr: Vec<f64> = if kappa.is_empty() {
+        Vec::new()
+    } else {
+        let mut z = vec![f64::NAN; ids];
+        real.iter().enumerate().for_each(|(i, u)| z[key(i, u)] = z_of(u));
+        z
+    };
+    // every set keeps its place (the folds are its even and odd sets); one beyond MAX_KAPPA holds nothing
+    let sets: Vec<(&Vec<Unit>, f64)> = null.iter().enumerate().map(|(j, v)| (v, kappa.get(j).copied().unwrap_or(0.0))).collect();
+    (sets.iter().filter(|(_, k)| k.abs() <= MAX_KAPPA).count() >= MIN_SETS).then(|| {
         // the null -log10 p of every unit, one column per set
-        let m: Vec<Vec<f32>> = he_par::map(null, |v| {
+        let m: Vec<Vec<f32>> = he_par::map(&sets, |&(v, k)| {
+            if k.abs() > MAX_KAPPA {
+                return vec![f32::NAN; ids];
+            }
             let mut c = vec![st.absent as f32; ids];
+            let s = (1.0 - k * k).sqrt();
             for (i, u) in v.iter().enumerate() {
-                c[key(i, u)] = nlp(u);
+                let j = key(i, u);
+                c[j] = match zr.get(j) {
+                    Some(&r) if k != 0.0 && r.is_finite() => {
+                        let z = z_of(u);
+                        if z.is_finite() { nlp_z((z - k * r) / s) } else { nlp(u) }
+                    }
+                    _ => nlp(u),
+                };
             }
             c
         });
@@ -135,14 +183,14 @@ pub fn place_units(x: &Stable, real: &mut [Unit], null: &mut [Vec<Unit>], rule: 
 }
 
 /// Both steps: every unit its place by its stability. A unit is the same in every set by its `Unit::id`, or by its index when the ids are
-/// not set (sets of one length). Permutations that are not `even` (`Curve::even`), fewer than `MIN_SETS` of them, or sets that cannot be matched: no places, so every reading is the
-/// marginal one.
-pub fn stratify(real: &mut [Unit], null: &mut [Vec<Unit>], rule: Rule, even: bool, st: Stability, counts: impl Fn(&Unit) -> bool) {
-    if !even || real.first().is_none_or(|u| u.id == crate::locate::NONE && null.iter().any(|v| v.len() != real.len())) {
+/// not set (sets of one length). Permutations that are not `even` (`Curve::even`) and come without `kappa`, fewer than `MIN_SETS` usable
+/// ones, or sets that cannot be matched: no places, so every reading is the marginal one.
+pub fn stratify(real: &mut [Unit], null: &mut [Vec<Unit>], rule: Rule, even: bool, kappa: &[f64], st: Stability, counts: impl Fn(&Unit) -> bool) {
+    if (!even && kappa.is_empty()) || real.first().is_none_or(|u| u.id == crate::locate::NONE && null.iter().any(|v| v.len() != real.len())) {
         return;
     }
     let ids = std::iter::once(&*real).chain(null.iter().map(|v| v.as_slice())).flat_map(|v| v.iter().enumerate().map(|(i, u)| key(i, u) + 1)).max().unwrap_or(0);
-    if let Some(x) = stability(null, ids, st) {
+    if let Some(x) = stability(real, null, kappa, ids, st) {
         place_units(&x, real, null, rule, counts);
     }
 }
@@ -158,6 +206,7 @@ fn between(pos: f32, g: usize) -> (usize, usize, f64) {
 /// the sets of weight `w`, `bin` the score bin of a unit the curve counts.
 pub(crate) fn knots(real: &[Unit], null: &[Vec<Unit>], w: &[f64], nb: usize, bin: impl Fn(&Unit) -> Option<usize> + Sync) -> [Vec<Vec<f64>>; 2] {
     let all_w: f64 = w.iter().sum();
+    let rho = reliability(real, |u| bin(u).is_some() && u.rank_value() < CUT_P);
     std::array::from_fn(|f| {
         let top = real.iter().map(|u| u.pos[f]).filter(|p| !p.is_nan()).fold(f32::NAN, f32::max);
         if top.is_nan() {
@@ -186,8 +235,44 @@ pub(crate) fn knots(real: &[Unit], null: &[Vec<Unit>], w: &[f64], nb: usize, bin
         let (rp, np) = (pool(&r), pool(&n));
         let k = SHRINK / rp.iter().sum::<f64>().max(1.0);
         let add = |a: &[f64], p: &[f64]| -> Vec<f64> { a.iter().zip(p).map(|(a, p)| a + k * p).collect() };
-        r.iter().zip(&n).map(|(r, n)| crate::posterior::steps(&add(r, &rp), &add(n, &np))).collect()
+        let flat = crate::posterior::steps(&rp, &np);
+        r.iter().zip(&n).map(|(r, n)| crate::posterior::steps(&add(r, &rp), &add(n, &np)).iter().zip(&flat).map(|(k, m)| rho * k + (1.0 - rho) * m).collect()).collect()
     })
+}
+
+/// How far the stability can be trusted: the rank correlation of the two folds' places over the real units `near` holds, in [0, 1].
+/// Few permutations give a noisy median, the folds then disagree and the knots' curves are drawn to the fold's curve of all units.
+fn reliability(real: &[Unit], near: impl Fn(&Unit) -> bool) -> f64 {
+    let (a, b): (Vec<f64>, Vec<f64>) = real.iter().filter(|u| !u.pos[0].is_nan() && !u.pos[1].is_nan() && near(u)).map(|u| (u.pos[0] as f64, u.pos[1] as f64)).unzip();
+    if a.len() < PER_CLASS {
+        return 0.0;
+    }
+    let (ra, rb) = (ranks(&a), ranks(&b));
+    let m = (a.len() as f64 + 1.0) / 2.0;
+    let (mut sab, mut saa, mut sbb) = (0.0, 0.0, 0.0);
+    ra.iter().zip(&rb).for_each(|(x, y)| {
+        let (x, y) = (x - m, y - m);
+        sab += x * y;
+        saa += x * x;
+        sbb += y * y;
+    });
+    let r = sab / (saa * sbb).sqrt();
+    if r.is_finite() { r.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// ranks from 1, ties sharing their mean rank
+fn ranks(v: &[f64]) -> Vec<f64> {
+    let mut o: Vec<usize> = (0..v.len()).collect();
+    o.sort_unstable_by(|&i, &j| v[i].total_cmp(&v[j]));
+    let mut r = vec![0.0; v.len()];
+    let mut i = 0;
+    while i < o.len() {
+        let j = i + o[i..].iter().take_while(|&&k| v[k] == v[o[i]]).count();
+        let mean = (i + j + 1) as f64 / 2.0;
+        o[i..j].iter().for_each(|&k| r[k] = mean);
+        i = j;
+    }
+    r
 }
 
 /// The lfdr of score bin `b` at a place: between its knots, the mean of the folds that place the unit; None without one.
@@ -225,13 +310,14 @@ mod tests {
         let mut null: Vec<Vec<Unit>> = (0..20).map(|j| (0..2200).map(|i| u(p_null(i, j))).collect()).collect();
         let marginal = Lfdr::of(&real, &null, Rule::Own).unwrap();
         assert_eq!(marginal.of_unit(&real[0]), marginal.at(1e-4));
-        stratify(&mut real, &mut null, Rule::Own, false, Stability::default(), |_| true);
+        stratify(&mut real, &mut null, Rule::Own, false, &[], Stability::default(), |_| true);
         assert!(real[0].pos[0].is_nan());
-        stratify(&mut real, &mut null, Rule::Own, true, Stability::default(), |_| true);
+        stratify(&mut real, &mut null, Rule::Own, true, &[], Stability::default(), |_| true);
         let l = Lfdr::of(&real, &null, Rule::Own).unwrap();
         assert_eq!(l.at(1e-4), marginal.at(1e-4));
         let (quiet, unstable) = (l.of_unit(&real[0]), l.of_unit(&real[2150]));
-        assert!(quiet < 0.5 * unstable, "{quiet} {unstable}");
+        // drawn to the family curve by the folds' agreement (rho), the order stays
+        assert!(quiet < 0.6 * unstable, "{quiet} {unstable}");
         // a permuted unit is read on one fold only
         assert!(null[0][0].pos[0].is_nan() && !null[0][0].pos[1].is_nan());
     }
