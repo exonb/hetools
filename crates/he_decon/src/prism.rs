@@ -77,8 +77,20 @@ fn em_step(nz: &[(usize, f64)], phi: &[f64], k: usize, th: &[f64], n: f64) -> (V
     ((0..k).map(|t| th[t] * acc[t] / n).collect(), ll)
 }
 
-fn loglik(nz: &[(usize, f64)], phi: &[f64], k: usize, th: &[f64]) -> f64 {
-    nz.iter().map(|&(g, x)| x * phi[g * k..(g + 1) * k].iter().zip(th).map(|(a, b)| a * b).sum::<f64>().max(1e-300).ln()).sum()
+/// The log-likelihoods of two θ in one pass over the genes
+fn loglik2(nz: &[(usize, f64)], phi: &[f64], k: usize, a: &[f64], b: &[f64]) -> (f64, f64) {
+    let (mut la, mut lb) = (0.0, 0.0);
+    for &(g, x) in nz {
+        let row = &phi[g * k..(g + 1) * k];
+        let (mut da, mut db) = (0.0, 0.0);
+        for t in 0..k {
+            da += row[t] * a[t];
+            db += row[t] * b[t];
+        }
+        la += x * da.max(1e-300).ln();
+        lb += x * db.max(1e-300).ln();
+    }
+    (la, lb)
 }
 
 fn project(v: &mut [f64]) {
@@ -113,7 +125,8 @@ pub(crate) fn theta(nz: &[(usize, f64)], phi: &[f64], k: usize, start: &[f64], o
             // a stabilising EM step from the proposal, kept only if it beats the plain double step
             let (p1, _) = em_step(nz, phi, k, &prop, n);
             evals += 1;
-            if loglik(nz, phi, k, &p1) >= loglik(nz, phi, k, &t2) {
+            let (lp, l2) = loglik2(nz, phi, k, &p1, &t2);
+            if lp >= l2 {
                 next = p1;
             }
         }
@@ -210,11 +223,11 @@ fn restrict(phi: &[f64], keep: &[bool], k: usize) -> Vec<f64> {
     out
 }
 
-/// One fit on the kept genes: θ (first pass, reference update, second pass) and the updated profile.
-fn fit(p: &Prepared, nzs: &[Vec<(usize, f64)>], phi0: &[f64], k: usize, o: &PrismOpts, log: &mut Vec<String>) -> (Vec<Vec<f64>>, Vec<f64>) {
+/// One fit on the kept genes: θ (first pass from `start`, reference update, second pass) and the updated profile. The likelihood
+/// is concave in θ, so the start (the previous round's θ when genes were dropped) changes the number of steps, not the optimum.
+fn fit(p: &Prepared, nzs: &[Vec<(usize, f64)>], phi0: &[f64], k: usize, start: &[Vec<f64>], o: &PrismOpts, log: &mut Vec<String>) -> (Vec<Vec<f64>>, Vec<f64>) {
     let ng = p.gene_id.len();
-    let flat = vec![1.0 / k as f64; k];
-    let th: Vec<Vec<f64>> = he_par::map(nzs, |nz| theta(nz, phi0, k, &flat, o));
+    let th: Vec<Vec<f64>> = he_par::map_range(nzs.len(), |i| theta(&nzs[i], phi0, k, &start[i], o));
     if o.sigma <= 0.0 {
         return (th, phi0.to_vec());
     }
@@ -244,14 +257,16 @@ pub fn run(p: &Prepared, o: &PrismOpts) -> Result<Decon> {
     let mut dropped: Vec<(usize, f64)> = Vec::new();
     let mut log = p.log.clone();
     log.push(format!("prism: {} genes, {} samples, EM fixed point (SQUAREM)", ng, p.samples.len()));
+    let mut start = vec![vec![1.0 / k as f64; k]; p.samples.len()];
     let (th, phi, nzs) = loop {
         let nzs: Vec<Vec<(usize, f64)>> =
             p.bulk_counts.iter().map(|c| c.iter().enumerate().filter(|&(g, &x)| x > 0.0 && keep[g]).map(|(g, &x)| (g, x)).collect()).collect();
-        let (th, phi) = fit(p, &nzs, &restrict(&base, &keep, k), k, o, &mut log);
+        let (th, phi) = fit(p, &nzs, &restrict(&base, &keep, k), k, &start, o, &mut log);
         if o.state_fold <= 0.0 || dropped.len() > ng / 2 {
             break (th, phi, nzs);
         }
-        // the worst miss of every kept gene over the samples
+        // the worst miss of every kept gene over the samples (the samples' kept reads summed once)
+        let tot: Vec<f64> = nzs.iter().map(|nz| nz.iter().map(|v| v.1).sum()).collect();
         let miss: Vec<f64> = he_par::map_range(ng, |g| {
             if !keep[g] {
                 return 0.0;
@@ -259,8 +274,7 @@ pub fn run(p: &Prepared, o: &PrismOpts) -> Result<Decon> {
             let row = &phi[g * k..(g + 1) * k];
             (0..nzs.len())
                 .map(|i| {
-                    let n: f64 = nzs[i].iter().map(|v| v.1).sum();
-                    let f = n * row.iter().zip(&th[i]).map(|(a, b)| a * b).sum::<f64>();
+                    let f = tot[i] * row.iter().zip(&th[i]).map(|(a, b)| a * b).sum::<f64>();
                     let x = p.bulk_counts[i][g];
                     if x.max(f) < o.state_reads { 0.0 } else { ((x + 1.0) / (f + 1.0)).log2().abs() }
                 })
@@ -275,6 +289,7 @@ pub fn run(p: &Prepared, o: &PrismOpts) -> Result<Decon> {
             keep[g] = false;
         }
         dropped.extend(new);
+        start = th;
     };
     let stats: Vec<(f64, f64)> = he_par::map_range(nzs.len(), |i| {
             let (nz, t) = (&nzs[i], &th[i]);
