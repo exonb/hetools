@@ -100,7 +100,43 @@ fn put_uints(t: &mut TableWriter<'_>, name: &str, v: &[u64]) -> Result<()> {
     Ok(())
 }
 
-fn put_data(t: &mut TableWriter<'_>, name: &str, d: &ColData) -> Result<()> {
+/// Numbers in f32 when their text shows no more than f32 holds: format `num` (6 significant digits) or `fix:d` (d decimals), each
+/// value rounded as its text is first; any other format (`sci`, the shortest text) keeps f64. `na`: the missing sentinel's bits.
+fn put_floats(t: &mut TableWriter<'_>, name: &str, v: &[f64], fmt: &Fmt, na: Option<u64>) -> Result<()> {
+    let round: Option<Box<dyn Fn(f64) -> f64>> = match *fmt {
+        Fmt::Num => Some(Box::new(|x: f64| {
+            if x == 0.0 || !x.is_finite() {
+                return x;
+            }
+            let m = 10f64.powi(5 - x.abs().log10().floor() as i32);
+            if m.is_finite() && m > 0.0 { (x * m).round() / m } else { x }
+        })),
+        Fmt::Fix(d) => Some(Box::new(move |x: f64| {
+            let m = 10f64.powi(d as i32);
+            if x.is_finite() { (x * m).round() / m } else { x }
+        })),
+        _ => None,
+    };
+    let fits = v.iter().all(|&x| !x.is_finite() || x == 0.0 || (1e-30..1e30).contains(&x.abs()));
+    match round.filter(|_| fits) {
+        Some(r) => {
+            let w: Vec<f32> = v.iter().map(|&x| if na == Some(x.to_bits()) { f32::from_bits(F32_NA) } else { r(x) as f32 }).collect();
+            let c = t.f32(name, &w)?;
+            if na.is_some() {
+                c.missing(F32_NA as u64);
+            }
+        }
+        None => {
+            let c = t.f64(name, v)?;
+            if let Some(m) = na {
+                c.missing(m);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn put_data(t: &mut TableWriter<'_>, name: &str, d: &ColData, fmt: &Fmt) -> Result<()> {
     match d {
         ColData::Unset(n) => {
             t.bool_opt(name, &vec![None; *n])?;
@@ -110,9 +146,7 @@ fn put_data(t: &mut TableWriter<'_>, name: &str, d: &ColData) -> Result<()> {
         }
         ColData::I64(v) => put_ints(t, name, v)?,
         ColData::U64(v) => put_uints(t, name, v)?,
-        ColData::F64(v) => {
-            t.f64(name, v)?.missing(F64_NA);
-        }
+        ColData::F64(v) => put_floats(t, name, v, fmt, Some(F64_NA))?,
         ColData::F32(v) => {
             t.f32(name, v)?.missing(F32_NA as u64);
         }
@@ -147,7 +181,7 @@ fn put_data(t: &mut TableWriter<'_>, name: &str, d: &ColData) -> Result<()> {
 pub fn put_table(w: &mut Writer, name: &str, section: Option<&str>, cols: &[Column]) -> Result<()> {
     let mut t = w.table(name, section)?;
     for c in cols {
-        put_data(&mut t, &c.name, &c.data)?;
+        put_data(&mut t, &c.name, &c.data, &c.fmt)?;
         let spec: &mut ColSpec = t.last_col().ok_or_else(|| Error::new(format!("{name}: column {} not written", c.name)))?;
         spec.fmt = c.fmt.to_string();
     }
@@ -165,13 +199,13 @@ pub fn put_columns(w: &mut Writer, name: &str, section: Option<&str>, t: &impl C
             ColRef::U8(v) => drop(tw.col(n, v)?),
             ColRef::U16(v) => drop(tw.col(n, v)?),
             ColRef::U32(v) => drop(tw.col(n, v)?),
-            ColRef::U64(v) => drop(tw.col(n, v)?),
+            ColRef::U64(v) => put_uints(&mut tw, n, v)?,
             ColRef::I8(v) => drop(tw.col(n, v)?),
             ColRef::I16(v) => drop(tw.col(n, v)?),
             ColRef::I32(v) => drop(tw.col(n, v)?),
-            ColRef::I64(v) => drop(tw.col(n, v)?),
+            ColRef::I64(v) => put_ints(&mut tw, n, v)?,
             ColRef::F32(v) => drop(tw.col(n, v)?),
-            ColRef::F64(v) => drop(tw.col(n, v)?),
+            ColRef::F64(v) => put_floats(&mut tw, n, v, f, None)?,
             ColRef::Bool(v) => drop(tw.bool_opt(n, &v.iter().map(|&b| Some(b)).collect::<Vec<_>>())?),
             ColRef::Str(v) => {
                 let distinct = v.iter().collect::<std::collections::HashSet<_>>().len();
@@ -181,7 +215,7 @@ pub fn put_columns(w: &mut Writer, name: &str, section: Option<&str>, t: &impl C
                     tw.utf8(n, v)?;
                 }
             }
-            ColRef::Data(d) => put_data(&mut tw, n, d)?,
+            ColRef::Data(d) => put_data(&mut tw, n, d, f)?,
         }
         let spec = tw.last_col().ok_or_else(|| Error::new(format!("{name}: column {n} not written")))?;
         spec.fmt = f.to_string();
