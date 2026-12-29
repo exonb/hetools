@@ -31,9 +31,15 @@ fn main() {
     println!("device: {:?}", he_gpu::device());
     let sc = he_align::Sc::default();
     let _ = sw_batch(&jobs[..2000], &Scoring::Dna(sc), true);
+    // the device alone (what it can take), then both targets together
+    he_gpu::device_only(true);
     let t = Instant::now();
     let g = sw_batch(&jobs, &Scoring::Dna(sc), true);
     let tg = t.elapsed().as_secs_f64();
+    he_gpu::device_only(false);
+    let t = Instant::now();
+    let both = sw_batch(&jobs, &Scoring::Dna(sc), true);
+    let tb = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let c: Vec<(i32, u32, u32)> = he_par::map(&jobs, |j| {
         let r = he_align::sw_end(j.0, j.1, &sc);
@@ -41,8 +47,8 @@ fn main() {
     });
     let tc = t.elapsed().as_secs_f64();
     let cells: f64 = jobs.iter().map(|j| (j.0.len() * j.1.len()) as f64).sum();
-    let bad = g.iter().zip(&c).filter(|(a, b)| a != b).count();
-    println!("dna: {n} jobs {:.2e} cells; gpu {tg:.3}s cpu(pool, sw_end) {tc:.3}s; differ {bad}", cells);
+    let bad = g.iter().zip(&c).filter(|(a, b)| a != b).count() + both.iter().zip(&c).filter(|(a, b)| a != b).count();
+    println!("dna: {n} jobs {:.2e} cells; gpu {tg:.3}s both {tb:.3}s cpu(pool, sw_end) {tc:.3}s; differ {bad}", cells);
     if let Some(i) = g.iter().zip(&c).position(|(a, b)| a != b) {
         println!("  first: {i} gpu {:?} cpu {:?} lens {} {}", g[i], c[i], jobs[i].0.len(), jobs[i].1.len());
     }
@@ -58,15 +64,20 @@ fn main() {
     let prot: Vec<Vec<u8>> = seqs.iter().map(|x| x.iter().step_by(3).map(|&c| (c as u64 * 2654435761 % 24) as u8).collect()).collect();
     let pj: Vec<(&[u8], &[u8])> = (0..n).map(|i| (&prot[2 * i][..], &prot[2 * i + 1][..])).collect();
     let big: Vec<(&[u8], &[u8])> = pj.iter().cycle().take(n * 8).copied().collect();
+    he_gpu::device_only(true);
     let t = Instant::now();
     let g = sw_batch(&big, &Scoring::Mat { m: &m, go: 11, ge: 1 }, true);
     let tg = t.elapsed().as_secs_f64();
+    he_gpu::device_only(false);
+    let t = Instant::now();
+    let both = sw_batch(&big, &Scoring::Mat { m: &m, go: 11, ge: 1 }, true);
+    let tb = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let c: Vec<(i32, u32, u32)> = he_par::map(&big, |j| {
         let r = he_align::sw_end_mat(j.0, j.1, &m, 11, 1);
         (r.0, r.1 as u32, r.2 as u32)
     });
     let tc = t.elapsed().as_secs_f64();
-    let bad = g.iter().zip(&c).filter(|(a, b)| a != b).count();
-    println!("mat: {} jobs; gpu {tg:.3}s cpu(pool, scalar) {tc:.3}s; differ {bad}", big.len());
+    let bad = g.iter().zip(&c).filter(|(a, b)| a != b).count() + both.iter().zip(&c).filter(|(a, b)| a != b).count();
+    println!("mat: {} jobs; gpu {tg:.3}s both {tb:.3}s cpu(pool, scalar) {tc:.3}s; differ {bad}", big.len());
 }

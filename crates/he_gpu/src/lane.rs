@@ -81,6 +81,10 @@ impl Launch<'_> {
     /// back: `cpu(i)`). In item order.
     pub fn share<O: Send>(self, cpu: &(dyn Fn(usize) -> O + Sync), fin: &(dyn Fn(usize, &Got) -> O + Sync)) -> Vec<O> {
         let (k, n) = (self.kernel, self.n);
+        let dev_only = DEVICE_ONLY.load(Relaxed);
+        if dev_only {
+            device();
+        }
         let Some(l) = (!POOL_ONLY.load(Relaxed)).then(lane).flatten().filter(|l| l.fits(k)) else {
             return he_par::map_range(n, cpu);
         };
@@ -105,7 +109,7 @@ impl Launch<'_> {
         for &i in &perm {
             cum.push(cum.last().unwrap() + costs[i as usize]);
         }
-        let req = Arc::new(Req::new(k, self.args, perm, cum, n_dev));
+        let req = Arc::new(Req::new(k, self.args, perm, cum, n_dev, dev_only));
         let out = Outs((0..n).map(|_| MaybeUninit::uninit()).collect());
         l.register(&req);
         let settle = Settle(l, &req);
@@ -172,10 +176,21 @@ impl Drop for Settle<'_> {
 }
 
 static POOL_ONLY: AtomicBool = AtomicBool::new(false);
+static DEVICE_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Leave every item the device may take to the device (`false`: both targets again), to compare the two targets.
+pub fn device_only(on: bool) {
+    DEVICE_ONLY.store(on, Relaxed);
+}
 
 /// Run every kernel on the pool from now on (`false`: both targets again), e.g. to compare the two.
 pub fn pool_only(on: bool) {
     POOL_ONLY.store(on, Relaxed);
+}
+
+/// Whether kernels may run on a device (one is open or opening), without waiting for it: worth preparing resident tables.
+pub fn present() -> bool {
+    lane().is_some_and(|l| l.state.load(Acquire) != DEAD)
 }
 
 /// The GPU's name and kind, None when kernels run on the pool only (no device, `HE_GPU=off`, or the device failed). Waits for
@@ -241,6 +256,8 @@ struct Req {
     /// cost before each position (n + 1)
     cum: Vec<u64>,
     n_dev: usize,
+    /// the pool takes only what the device may not (`device_only`)
+    dev_only: bool,
     /// positions not taken yet: front..back
     ends: Mutex<(usize, usize)>,
     uni: Vec<u32>,
@@ -261,7 +278,7 @@ unsafe impl Send for Req {}
 unsafe impl Sync for Req {}
 
 impl Req {
-    fn new(k: &'static KernelDef, args: &[Arg], perm: Vec<u32>, cum: Vec<u64>, n_dev: usize) -> Req {
+    fn new(k: &'static KernelDef, args: &[Arg], perm: Vec<u32>, cum: Vec<u64>, n_dev: usize, dev_only: bool) -> Req {
         // SAFETY: the call does not return before the lane is done with the request (`Settle`)
         let args: &'static [Arg<'static>] = unsafe { std::mem::transmute::<&[Arg], &'static [Arg<'static>]>(args) };
         let (mut uni, mut tabs, mut lens, mut accs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -285,6 +302,7 @@ impl Req {
             perm,
             cum,
             n_dev,
+            dev_only,
             ends: Mutex::new((0, back)),
             uni,
             tabs,
@@ -327,7 +345,8 @@ impl Req {
     }
     fn take_back(&self, w: usize) -> Option<Range<usize>> {
         let mut e = lock(&self.ends);
-        let left = e.1 - e.0;
+        let floor = if self.dev_only { e.0.max(self.n_dev) } else { e.0 };
+        let left = e.1.saturating_sub(floor);
         if left == 0 {
             return None;
         }
@@ -335,9 +354,11 @@ impl Req {
         e.1 -= b;
         Some(e.1..e.1 + b)
     }
+    /// something a pool thread can take now
     fn has_work(&self) -> bool {
         let e = lock(&self.ends);
-        e.0 < e.1 || !lock(&self.ready).is_empty() || !lock(&self.redo).is_empty()
+        let floor = if self.dev_only { e.0.max(self.n_dev) } else { e.0 };
+        floor < e.1 || !lock(&self.ready).is_empty() || !lock(&self.redo).is_empty()
     }
     fn finished(&self) -> bool {
         let e = lock(&self.ends);
@@ -429,7 +450,9 @@ impl Lane {
             let cpu = if cn > 1_000_000 { cc as f64 / (cn as f64 * 1e-9) } else { rate.cpu } * width;
             let mut e = lock(&r.ends);
             let left = (r.cum[e.1] - r.cum[e.0]) as f64;
-            let share = if rate.gpu > 0.0 && cpu > 0.0 { left * rate.gpu / (rate.gpu + cpu) } else { left / 2.0 };
+            let share = if r.dev_only {
+                f64::MAX
+            } else if rate.gpu > 0.0 && cpu > 0.0 { left * rate.gpu / (rate.gpu + cpu) } else { left / 2.0 };
             let lens: Vec<_> = r.put_lens().collect();
             let rags: Vec<_> = r.rags().collect();
             let mut plens: Vec<u32> = Vec::new();

@@ -14,6 +14,6 @@ mod vk;
 pub mod sw;
 
 pub use he_gpu_macro::kernel;
-pub use lane::{device, pool_only, Got, Launch};
+pub use lane::{device, device_only, pool_only, present, Got, Launch};
 pub use sw::{sw_batch, Scoring};
 pub use types::{atomic_words, view, Arg, Bits, ColSrc, Cols, KernelDef, Pod, PutPtr, RagSrc, Rags, Resident, ResidentRef, TabSrc, View32, __word, bytes};

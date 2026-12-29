@@ -102,6 +102,8 @@ fn ieee(a: Col<f32>, b: Col<f32>, c: Col<f64>, e: Col<f64>, q: Out<f32>, r: Out<
 
 fn main() {
     println!("device: {:?}", he_gpu::device());
+    // the "gpu" side of each comparison: every item the device may take, on the device
+    he_gpu::device_only(true);
     {
         let mut s = 11u64;
         let n = 1 << 20;
@@ -125,6 +127,7 @@ fn main() {
     let w: Vec<[i32; 2]> = (0..n).map(|_| [(rng(&mut s) % 300) as i32 - 50, (rng(&mut s) % 300) as i32]).collect();
     let run = |pool: bool| {
         he_gpu::pool_only(pool);
+        he_gpu::device_only(!pool);
         mix(&v, &x, &w, 1.25)
     };
     let (g, c) = (run(false), run(true));
@@ -140,6 +143,7 @@ fn main() {
     let t: Vec<u64> = (0..97).map(|_| rng(&mut s)).collect();
     let run = |pool: bool| {
         he_gpu::pool_only(pool);
+        he_gpu::device_only(!pool);
         wide(&h, &z, &t)
     };
     let (g, c) = (run(false), run(true));
@@ -152,6 +156,7 @@ fn main() {
     let x: Vec<f64> = (0..n).map(|i| if i % 10 == 0 { (rng(&mut s) % 1_400_000) as f64 / 1000.0 - 700.0 } else { 10f64.powf((rng(&mut s) % 6_000_000) as f64 / 1e6 - 3.0) }).collect();
     let run = |pool: bool| {
         he_gpu::pool_only(pool);
+        he_gpu::device_only(!pool);
         math(&x)
     };
     let (g, c) = (run(false), run(true));
@@ -189,6 +194,7 @@ fn main() {
     let res = he_gpu::Resident::new(tv.clone());
     let go = |pool: bool, resident: bool| {
         he_gpu::pool_only(pool);
+        he_gpu::device_only(!pool);
         let mut h = vec![0u32; 257];
         let mut sm = vec![0i32; 31];
         let o = if resident { hist(&v, &res, &mut h, &mut sm) } else { hist(&v, &tv, &mut h, &mut sm) };
