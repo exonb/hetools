@@ -21,11 +21,15 @@ pub struct Opts {
     pub max_out: usize,
     /// hits with a larger E-value are dropped
     pub max_evalue: f64,
+    /// exact seeds kept per strand (memory bound; a long repeat-rich query reaches it)
+    pub max_seeds: usize,
+    /// cells of one banded alignment (13 bytes each); a larger group is skipped
+    pub max_cells: usize,
 }
 
 impl Default for Opts {
     fn default() -> Opts {
-        Opts { max_hits: 2000, flank: 300, band: 24, max_out: 50, max_evalue: 1e-5 }
+        Opts { max_hits: 2000, flank: 300, band: 24, max_out: 50, max_evalue: 1e-5, max_seeds: 500_000, max_cells: 12_000_000 }
     }
 }
 
@@ -109,6 +113,9 @@ fn seeds(seed: &SeedFile, genome: &[u8], glen: u64, q: &[u8], o: &Opts) -> Vec<(
             }
             if (0..2 * K).all(|j| base(genome, g as usize + j) as u8 == q[p + j]) {
                 out.push((p, g));
+                if out.len() >= o.max_seeds {
+                    return out;
+                }
             }
         }
     }
@@ -241,6 +248,10 @@ pub fn search(seq: &SeqFile, seed: &SeedFile, l: &Layout, query: &[u8], o: &Opts
         for (qf, ql, dmin, dmax, _) in groups {
             let qa = qf.saturating_sub(o.flank);
             let qb = (ql + 2 * K + o.flank).min(n);
+            let width = (dmax - dmin) as usize + 2 * o.band + 3;
+            if (qb - qa + 1).saturating_mul(width) > o.max_cells {
+                continue;
+            }
             let Some((score, (qs, qe), (gs, ge), cols)) = align(genome, l.len, &q, qa, qb, dmin - o.band as i64, dmax + o.band as i64) else { continue };
             // the record of the hit (an alignment never crosses into the padding of the next record: it scores as A, the
             // record end is checked)

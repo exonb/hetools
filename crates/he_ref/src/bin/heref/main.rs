@@ -13,7 +13,7 @@
 //!       one CSV row per hit
 //!   heref pcr DIR --seq PRIMER [--seq2 PRIMER] [--mm N] [--size MIN-MAX]
 //!       primer sites (<= N mismatches, default 2) on the genome of a folder and the products within the size range
-//!       (default 50-800): one CSV row per product
+//!       (default 50-800): one CSV row per product (HEREF_FULL_SCAN=1: without the seed filter, to check it)
 //!   heref info FILE
 //!       rows, sources and fingerprints of a .hseq / .hanno file
 //!   heref fetch REFS.yml [--only spec,spec]
@@ -92,6 +92,7 @@ fn main() {
             if let Some((x, y)) = a.get("size").and_then(|s| s.split_once('-')) {
                 (o.min_size, o.max_size) = (x.parse().unwrap_or_else(|_| die("--size MIN-MAX")), y.parse().unwrap_or_else(|_| die("--size MIN-MAX")));
             }
+            o.full_scan = std::env::var_os("HEREF_FULL_SCAN").is_some();
             pcr(&dir, &ps, &o);
         }
         "fetch" => {
@@ -140,7 +141,12 @@ fn pcr(dir: &Path, ps: &[&[u8]], o: &he_ref::pcr::Opts) {
     let seq = SeqFile::open(&dir.join(he_ref::SEQ)).unwrap_or_else(|e| die(e));
     let t = Instant::now();
     let f = he_ref::pcr::search(&seq, ps, o);
-    eprintln!("{} sites, {} products{}, {:.3} s", f.sites.len(), f.products.len(), if f.truncated { " (truncated)" } else { "" }, t.elapsed().as_secs_f64());
+    // order-free fingerprint of the sites (filter vs full scan)
+    let fp = f.sites.iter().fold(0u64, |a, x| {
+        let h = (x.chrom as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ x.start.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ ((x.primer as u64) << 56 | (x.strand as u64) << 48 | (x.mm as u64) << 40 | (x.mm3 as u64) << 32);
+        a.wrapping_add(h ^ (h >> 29))
+    });
+    eprintln!("{} sites (fp {fp:016x}), {} products{}, {:.3} s", f.sites.len(), f.products.len(), if f.truncated { " (truncated)" } else { "" }, t.elapsed().as_secs_f64());
     println!("chrom,start,end,size,fwd,fwd_mm,fwd_mm3,rev,rev_mm,rev_mm3");
     for p in &f.products {
         let (a, b) = (&f.sites[p.fwd], &f.sites[p.rev]);

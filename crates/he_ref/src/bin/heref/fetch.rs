@@ -170,9 +170,10 @@ fn gca_of(gtf: &Path) -> Option<String> {
     None
 }
 
-/// The RefSeq twin of a GenBank assembly, when it has a RefSeq annotation.
+/// The RefSeq twin of a GenBank assembly, when it has a RefSeq annotation. All versions are asked for: a superseded
+/// assembly (Sscrofa11.1, GRCm38) is not reported otherwise, yet its RefSeq annotation is still on the FTP site.
 fn paired(gca: &str) -> R<Option<String>> {
-    let t = curl_text(&format!("{NCBI_API}/{gca}/dataset_report"))?;
+    let t = curl_text(&format!("{NCBI_API}/{gca}/dataset_report?filters.assembly_version=all_assemblies"))?;
     let Some(i) = t.find("\"paired_assembly\":{") else { return Ok(None) };
     let p = &t[i..t[i..].find('}').map_or(t.len(), |j| i + j)];
     let acc = p.split("\"accession\":\"").nth(1).and_then(|x| x.split('"').next()).filter(|x| x.starts_with("GCF_"));
