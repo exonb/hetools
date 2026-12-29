@@ -75,8 +75,9 @@ deduplicated by address, records, uniforms) and does not compete with the pool f
 item, as much as a light kernel takes on the device (measured: 0.48 us beside 0.45 us for a read's seeds), so many small
 items are better passed as fewer, larger ones.
 
-Chunk size: the first chunk of a kernel is FIRST items (to measure it); then about TARGET_S of the whole chunk's time
-(packing to results) at the measured rate, at least FILL items, never past HARD_S (the driver's watchdog), the scratch /
+Chunk size: the first chunk of a kernel is FIRST items, at most FIRST_S of one pool thread's time, and alone on the device
+(to measure it); then about TARGET_S of the whole chunk's time
+(packing to results) at the measured rate, at least FILL items, never past HARD_S at the rate of whole chunks (see The watchdog), the scratch /
 put limits of a binding or the workgroup limit; and never more than the device's share of what is left between the ends
 (rates of both targets), so the last chunk does not keep the pool waiting.
 
@@ -108,7 +109,11 @@ offsets and lengths in its record), one buffer per `Tab`, one per `Acc`. Scratch
 ## Rates
 
 Per kernel the lane keeps smoothed rates (cost per second): the device's whole chunks, and the pool's (from its blocks,
-per thread). They size chunks only; there is no routing decision to get wrong. A device that fails (or times out, 60 s)
+per thread). They size chunks only; there is no routing decision to get wrong. A chunk that does not fill the device
+takes about as long as one item does, whatever its size, so a chunk's time is taken as latency + cost / rate, the two fitted
+to the recent chunks by least squares. (With cost / time alone a small chunk would lower the rate, the rate the next share,
+down to chunks of one item.) Chunks all of one size leave the rate as it was. The device's share is the one with which it, its latency included, and the pool end together;
+once a call has begun, a rest shorter than the latency is left to the pool. A device that fails (or times out, 60 s)
 is dropped: its pending items go back to the pool, later calls run on the pool.
 
 ## Failing safely
@@ -120,6 +125,7 @@ items go back to the pool, which would have computed them anyway.
 |---|---|---|
 | no loader, no device, too little free memory | opening | the device |
 | a Vulkan call fails, an allocation fails, a submit takes 60 s | the lane | the device |
+| the system resets the driver while a chunk runs | the chunk's mark | the device |
 | the driver crashes on a kernel, or hangs, or computes it wrong | its trial in a child process | the kernel |
 | results drift from the CPU's later on | the audit of each chunk | the kernel |
 
@@ -160,6 +166,21 @@ that differs drops the kernel and the whole chunk is done by the pool (accumulat
   Outputs that lose digits by cancellation, or sit at a flat optimum, need their own.
 - A kernel calling `fast_exp fast_ln fast_powf` or float `%` is not bit-exact and gives a `tol` as well.
 - Not seen by the audit: the sums of an `Acc` (the trial compares them), and errors in a few items only.
+
+- `HE_GPU_AUDIT=all` audits every item and prints the slowest one's time on the CPU: run a new or changed kernel once with it
+  on real data. A kernel whose tables are above TRY_TABLES has no other check of its results before its first chunk.
+
+### The watchdog
+
+Windows resets the driver when a submit holds the device for 2 s (event 153 of nvlddmkm, LiveKernelEvent 141),
+and the process loses its device. The fence of the killed submit may still be signalled, without an
+error, with the results never copied: the slot then holds the chunk before (seen on an RTX 3060). So the last command of
+every submit writes the submit's number into a mapped word, and only a chunk whose number is there has finished.
+
+HARD_S keeps chunks far from the 2 s, but a chunk is never shorter than its slowest item, and one lane is 30 to 100
+times slower than a CPU thread. An item of tens of ms on the CPU is therefore too long, and a cost by length does not show it: a
+long read in repeats took 35 ms where the mean was 0.2 ms, and its chunk was killed. A kernel whose items have no small bound
+counts its steps and gives back past a budget.
 
 ### Several processes on one card
 

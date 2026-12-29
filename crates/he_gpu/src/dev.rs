@@ -37,6 +37,9 @@ pub struct Gpu {
     used: Cell<[u64; 16]>,
     cbs: Vec<Ptr>,
     fences: Vec<Handle>,
+    /// the number of each slot's last submit, and the mapped words the device writes it to as the submit's last step
+    marks: [Cell<u32>; SLOTS],
+    mark: Option<Buf>,
 }
 
 pub struct Buf {
@@ -195,7 +198,7 @@ impl Gpu {
             }
             let shared = vk::MEM_DEVICE_LOCAL | vk::MEM_HOST_VISIBLE | vk::MEM_HOST_COHERENT;
             let direct = integrated && mem.types[..mem.n_types as usize].iter().any(|t| t.flags & shared == shared);
-            Ok(Gpu {
+            let mut g = Gpu {
                 name: props.name(),
                 id: props.id(),
                 integrated,
@@ -213,7 +216,13 @@ impl Gpu {
                 used: Cell::new([0; 16]),
                 cbs,
                 fences,
-            })
+                marks: Default::default(),
+                mark: None,
+            };
+            let b = g.buffer(SLOTS as u64 * 4, true)?;
+            std::ptr::write_bytes(b.ptr, 0, SLOTS * 4);
+            g.mark = Some(b);
+            Ok(g)
         }
     }
 
@@ -381,6 +390,7 @@ impl Gpu {
     pub fn submit(&self, slot: usize, k: Option<&Kernel>, binds: &[&Buf], push: &[u8], groups: u32, up: &[(&Buf, &Buf, u64, u64)], down: &[(&Buf, &Buf, u64)]) -> Result<(), String> {
         let barrier = |src: u32, dst: u32| vk::MemBarrier { s_type: vk::ST_MEMORY_BARRIER, next: null(), src, dst };
         let (d, cb) = (&self.d, self.cbs[slot]);
+        let mark = self.mark.as_ref().ok_or("no buffer for marks")?;
         // SAFETY: Vulkan calls on this device; the slot's previous submit has finished (`done`), so its descriptor sets and
         // command buffer are free
         unsafe {
@@ -426,19 +436,22 @@ impl Gpu {
                 }
                 (d.vkCmdDispatch)(cb, groups, 1, 1);
             }
-            if down.is_empty() {
-                let b = barrier(vk::ACC_SHADER_WRITE | vk::ACC_TRANSFER_WRITE, vk::ACC_HOST_READ);
-                (d.vkCmdPipelineBarrier)(cb, vk::PIPE_COMPUTE | vk::PIPE_TRANSFER, vk::PIPE_HOST, 0, 1, &b, 0, null(), 0, null());
-            } else {
+            if !down.is_empty() {
                 let b = barrier(vk::ACC_SHADER_WRITE, vk::ACC_TRANSFER_READ);
                 (d.vkCmdPipelineBarrier)(cb, vk::PIPE_COMPUTE, vk::PIPE_TRANSFER, 0, 1, &b, 0, null(), 0, null());
                 for (src, dst, n) in down.iter().filter(|x| x.2 > 0) {
                     let r = vk::BufferCopy { src: 0, dst: 0, size: *n };
                     (d.vkCmdCopyBuffer)(cb, src.buf, dst.buf, 1, &r);
                 }
-                let b = barrier(vk::ACC_TRANSFER_WRITE, vk::ACC_HOST_READ);
-                (d.vkCmdPipelineBarrier)(cb, vk::PIPE_TRANSFER, vk::PIPE_HOST, 0, 1, &b, 0, null(), 0, null());
             }
+            // the submit's number, written after all the rest (`done`)
+            let no = self.marks[slot].get().wrapping_add(1);
+            self.marks[slot].set(no);
+            let b = barrier(vk::ACC_SHADER_WRITE | vk::ACC_TRANSFER_WRITE, vk::ACC_TRANSFER_WRITE);
+            (d.vkCmdPipelineBarrier)(cb, vk::PIPE_COMPUTE | vk::PIPE_TRANSFER, vk::PIPE_TRANSFER, 0, 1, &b, 0, null(), 0, null());
+            (d.vkCmdFillBuffer)(cb, mark.buf, slot as u64 * 4, 4, no);
+            let b = barrier(vk::ACC_SHADER_WRITE | vk::ACC_TRANSFER_WRITE, vk::ACC_HOST_READ);
+            (d.vkCmdPipelineBarrier)(cb, vk::PIPE_COMPUTE | vk::PIPE_TRANSFER, vk::PIPE_HOST, 0, 1, &b, 0, null(), 0, null());
             check((d.vkEndCommandBuffer)(cb), "vkEndCommandBuffer")?;
             let si = vk::SubmitInfo {
                 s_type: vk::ST_SUBMIT_INFO,
@@ -455,7 +468,9 @@ impl Gpu {
         }
     }
 
-    /// Whether the slot's submit has finished (then its fence is reset for the next one).
+    /// Whether the slot's submit has finished (then its fence is reset for the next one). A driver that was reset (a submit past
+    /// the system's watchdog) may signal the fence of the submit it killed, whose buffers then hold what they held before: only a
+    /// submit that has written its mark has finished.
     pub fn done(&self, slot: usize) -> Result<bool, String> {
         // SAFETY: the slot's fence, signalled by its one submit
         unsafe {
@@ -466,7 +481,9 @@ impl Gpu {
             check(r, "vkWaitForFences")?;
             check((self.d.vkResetFences)(self.dev, 1, &self.fences[slot]), "vkResetFences")?;
         }
-        Ok(true)
+        // SAFETY: a mapped word of the mark buffer; the device writes it before the fence is signalled
+        let got = self.mark.as_ref().map(|b| unsafe { (b.ptr as *const u32).add(slot).read_volatile() });
+        if got == Some(self.marks[slot].get()) { Ok(true) } else { Err("the driver was reset while a chunk was running".into()) }
     }
 
     /// Wait until one of `slots` (submitted) has finished, or `ns` nanoseconds.

@@ -414,6 +414,7 @@ table!(Dev, Ptr, {
     vkEndCommandBuffer: fn(Ptr) -> Res;
     vkResetCommandBuffer: fn(Ptr, u32) -> Res;
     vkCmdCopyBuffer: fn(Ptr, Handle, Handle, u32, *const BufferCopy);
+    vkCmdFillBuffer: fn(Ptr, Handle, u64, u64, u32);
     vkCmdPipelineBarrier: fn(Ptr, u32, u32, u32, u32, *const MemBarrier, u32, *const c_void, u32, *const c_void);
     vkCmdBindPipeline: fn(Ptr, u32, Handle);
     vkCmdBindDescriptorSets: fn(Ptr, u32, Handle, u32, u32, *const Handle, u32, *const u32);

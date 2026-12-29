@@ -20,13 +20,15 @@ use std::time::{Duration, Instant};
 
 const WG: usize = 64;
 const GROUPS_MAX: usize = 65535;
-/// a chunk aims at this long, packing to results, and is never sized past HARD_S (the driver's watchdog is ~2 s)
+/// a chunk aims at this long, packing to results, and is never sized past HARD_S: SLOTS of them behind each other, their items
+/// costlier than those before, stay below the system's watchdog (2 s on Windows, which then resets the driver)
 const TARGET_S: f64 = 0.1;
-const HARD_S: f64 = 1.0;
+const HARD_S: f64 = 0.3;
 /// items a chunk takes regardless of TARGET_S (the GPU needs tens of thousands of threads to fill)
 const FILL: usize = 1 << 15;
-/// the first chunk of a kernel (its speed unknown)
+/// the first chunk of a kernel (its speed unknown), and at most this much time of one pool thread
 const FIRST: usize = 4096;
+const FIRST_S: f64 = 0.25;
 /// bytes of a resident table copied per step
 const UP_PIECE: usize = 64 << 20;
 /// a submit not done after this long: the device is gone
@@ -404,9 +406,35 @@ impl Req {
 
 #[derive(Default, Clone, Copy)]
 struct Rate {
-    /// cost per second, smoothed; 0 = not measured: the device's whole chunks, and one pool thread
+    /// cost per second; 0 = not measured: the device's chunks beyond their latency, and one pool thread (smoothed)
     gpu: f64,
     cpu: f64,
+    /// seconds a chunk takes beyond its cost / `gpu`
+    lat: f64,
+    /// cost per second of the device's whole chunks, latency included
+    whole: f64,
+    /// the recent chunks, the older the less: sums of 1, cost, seconds, cost^2, cost * seconds
+    sum: [f64; 5],
+}
+
+impl Rate {
+    /// A chunk done: seconds = lat + cost / gpu fitted to the recent ones.
+    fn chunk(&mut self, c: f64, t: f64) {
+        for (s, x) in self.sum.iter_mut().zip([1.0, c, t, c * c, c * t]) {
+            *s = 0.9 * *s + x;
+        }
+        let [w, sc, st, scc, sct] = self.sum;
+        let (c, t) = (sc / w, st / w);
+        let (var, cov) = (scc / w - c * c, sct / w - c * t);
+        // the rate without a latency is the least it can be; noise must not make it boundless
+        let least = c / t;
+        if var > 0.01 * c * c {
+            self.gpu = if cov > 0.0 { var / cov } else { f64::MAX };
+        }
+        self.gpu = self.gpu.clamp(least, 20.0 * least);
+        self.lat = t - c / self.gpu;
+        self.whole = least;
+    }
 }
 
 fn smooth(old: f64, x: f64) -> f64 {
@@ -497,8 +525,7 @@ impl Lane {
     }
     fn note_gpu(&self, k: &KernelDef, cost: u64, secs: f64) {
         let mut m = lock(&self.rates);
-        let r = m.entry(k as *const KernelDef as usize).or_default();
-        r.gpu = smooth(r.gpu, cost as f64 / secs.max(1e-4));
+        m.entry(k as *const KernelDef as usize).or_default().chunk(cost as f64, secs.max(1e-4));
     }
 
     /// The next chunk: from the fronts of the requests of the first one's kernel and tables whose resident tables are up, about
@@ -519,8 +546,13 @@ impl Lane {
             (a, b.to_vec(), c)
         };
         let rate = self.rate(k);
-        let width = he_par::width().max(1) as f64;
-        let (soft, hard, most) = if rate.gpu > 0.0 { (rate.gpu * TARGET_S, rate.gpu * HARD_S, WG * GROUPS_MAX) } else { (f64::MAX, f64::MAX, FIRST) };
+        // one chunk at a time until the kernel is measured
+        if rate.gpu == 0.0 && q.iter().any(|r| std::ptr::eq(r.k, k) && r.flying.load(Acquire) > 0) {
+            return Vec::new();
+        }
+        // calls pending side by side have the pool's threads between them
+        let width = he_par::width().max(1) as f64 / q.iter().filter(|r| !r.stop.load(Acquire)).count().max(1) as f64;
+        let (soft, hard, most) = if rate.gpu > 0.0 { (rate.gpu * TARGET_S, rate.whole * HARD_S, WG * GROUPS_MAX) } else { (f64::MAX, if rate.cpu > 0.0 { rate.cpu * FIRST_S } else { f64::MAX }, FIRST) };
         // no buffer past what a binding spans
         let most = most.min((range / 4 / k.rec.max(k.out_words).max(1) as u64) as usize);
         let mut dwords = 0u64;
@@ -537,7 +569,10 @@ impl Lane {
             let left = (r.cum[e.1] - r.cum[e.0]) as f64;
             let share = if r.dev_only {
                 f64::MAX
-            } else if rate.gpu > 0.0 && cpu > 0.0 { left * rate.gpu / (rate.gpu + cpu) } else { left / 2.0 };
+            } else if rate.gpu > 0.0 && cpu > 0.0 { (left - rate.lat * cpu) * rate.gpu / (rate.gpu + cpu) } else { left / 2.0 };
+            if share <= 0.0 && e.0 > 0 {
+                continue;
+            }
             let lens: Vec<_> = r.put_lens().collect();
             let rags: Vec<_> = r.rags().collect();
             let mut plens: Vec<u32> = Vec::new();
@@ -1029,6 +1064,8 @@ pub(crate) struct Ctx {
     scr_words: u64,
     /// chunks audited (moves the audited positions)
     audits: u64,
+    /// every item of every chunk is audited (`HE_GPU_AUDIT=all`), to check a kernel
+    audit_all: bool,
 }
 
 /// `n` words of a mapped buffer
@@ -1050,7 +1087,7 @@ impl Ctx {
         let gpu = Gpu::open(want)?;
         let scr_words = gpu.max_range.min(1 << 30) / 4;
         let none = || (0..SLOTS).map(|_| Vec::new()).collect();
-        Ok(Ctx { gpu, kernels: HashMap::new(), host: none(), dev: none(), resident: HashMap::new(), ready: HashSet::new(), scr_words, audits: 0 })
+        Ok(Ctx { gpu, kernels: HashMap::new(), host: none(), dev: none(), resident: HashMap::new(), ready: HashSet::new(), scr_words, audits: 0, audit_all: std::env::var("HE_GPU_AUDIT").is_ok_and(|v| v == "all") })
     }
 
     /// buffer `i` of slot `s` holds at least `bytes`: scratch on the device only; the rest a mapped host buffer (and a device
@@ -1307,9 +1344,11 @@ impl Ctx {
         };
         self.audits += 1;
         let t0 = Instant::now();
+        let mut slowest = (0u128, 0usize);
         let sums = audit::accs(first.accs.iter().map(|v| v.len()));
-        for (done, mut j) in audit::spread(n, self.audits.wrapping_mul(0x9e37_79b9_7f4a_7c15)).enumerate() {
-            if done >= 2 && t0.elapsed().as_secs_f64() > AUDIT_SHARE * secs {
+        let picked: Box<dyn Iterator<Item = usize>> = if self.audit_all { Box::new(0..n) } else { Box::new(audit::spread(n, self.audits.wrapping_mul(0x9e37_79b9_7f4a_7c15))) };
+        for (done, mut j) in picked.enumerate() {
+            if !self.audit_all && done >= 2 && t0.elapsed().as_secs_f64() > AUDIT_SHARE * secs {
                 break;
             }
             let g = mem.got(k, j);
@@ -1321,9 +1360,15 @@ impl Ctx {
                 continue;
             };
             let i = t.req.perm[pos] as usize;
-            if let Some(e) = audit::differ(k, &audit::want(k, t.req.raw, i, &sums), &g) {
+            let t1 = Instant::now();
+            let want = audit::want(k, t.req.raw, i, &sums);
+            slowest = slowest.max((t1.elapsed().as_nanos(), i));
+            if let Some(e) = audit::differ(k, &want, &g) {
                 return Err(format!("item {i} is {e}"));
             }
+        }
+        if self.audit_all {
+            eprintln!("he_gpu: {}: all {n} items as on the CPU, mean {:.4} ms there, the slowest {:.4} ms (item {})", k.name, t0.elapsed().as_secs_f64() * 1e3 / n.max(1) as f64, slowest.0 as f64 * 1e-6, slowest.1);
         }
         Ok(mem)
     }
