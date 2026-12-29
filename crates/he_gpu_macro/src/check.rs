@@ -648,6 +648,14 @@ pub fn kernel(k: &mut Kernel) -> Res<()> {
 
 /// Drop the helpers (prelude ones above all) no call reaches.
 pub fn prune(k: &mut Kernel) {
+    let fast = k.fast;
+    prune_fns(k);
+    if fast {
+        k.fns.retain(|f| !f.name.starts_with("__div_") && !f.name.starts_with("__sqrt_"));
+    }
+}
+
+fn prune_fns(k: &mut Kernel) {
     fn calls_e(e: &Expr, out: &mut Vec<String>) {
         match &e.k {
             EK::Call(n, a) => {

@@ -238,6 +238,8 @@ struct F<'a> {
     loops: Vec<(u32, u32)>,
     done: bool,
     kc: Option<KCx>,
+    /// the device's own `/` and `sqrt`
+    fast: bool,
 }
 
 type R<T> = Result<T, Error>;
@@ -555,6 +557,7 @@ impl F<'_> {
                 Bin::Add => self.fval(FAdd, ti, &[a, b]),
                 Bin::Sub => self.fval(FSub, ti, &[a, b]),
                 Bin::Mul => self.fval(FMul, ti, &[a, b]),
+                Bin::Div if self.fast => self.fval(FDiv, ti, &[a, b]),
                 Bin::Div => {
                     let f = self.helper(if *t == Ty::F64 { "__div_f64" } else { "__div_f32" });
                     self.val(FunctionCall, ti, &[f, a, b])
@@ -821,6 +824,7 @@ impl F<'_> {
             "abs" => self.ext(ti, if rt.float() { GL_FAbs } else { GL_SAbs }, &[rv]),
             "floor" => self.ext(ti, GL_Floor, &[rv]),
             "ceil" => self.ext(ti, GL_Ceil, &[rv]),
+            "sqrt" if self.fast => self.ext(ti, GL_Sqrt, &[rv]),
             "sqrt" => {
                 let f = self.helper(if rt == Ty::F64 { "__sqrt_f64" } else { "__sqrt_f32" });
                 self.val(FunctionCall, ti, &[f, rv])
@@ -1039,7 +1043,7 @@ pub fn module(k: &Kernel, lay: &Layout) -> R<(Vec<u32>, bool, bool)> {
         }
         let entry = m.id();
         let ids = fn_ids.clone();
-        let mut g = F { m: &mut m, params: &[], lay, fn_ids: &ids, vars: Vec::new(), body: Vec::new(), locals: Vec::new(), local_ty: &f.locals, loops: Vec::new(), done: false, kc: None };
+        let mut g = F { m: &mut m, params: &[], lay, fn_ids: &ids, vars: Vec::new(), body: Vec::new(), locals: Vec::new(), local_ty: &f.locals, loops: Vec::new(), done: false, kc: None, fast: k.fast };
         g.locals = f.locals.iter().map(|t| g.new_var(t)).collect::<Vec<u32>>();
         for (p, v) in f.params.iter().zip(&pvals) {
             let var = g.locals[p.2];
@@ -1062,7 +1066,7 @@ pub fn module(k: &Kernel, lay: &Layout) -> R<(Vec<u32>, bool, bool)> {
     let void = m.tk(TK::Void);
     let fty = m.tk(TK::Fn(void, vec![]));
     let entry = m.id();
-    let mut g = F { m: &mut m, params: &k.params, lay, fn_ids: &fn_ids, vars: Vec::new(), body: Vec::new(), locals: Vec::new(), local_ty: &k.locals, loops: Vec::new(), done: false, kc: None };
+    let mut g = F { m: &mut m, params: &k.params, lay, fn_ids: &fn_ids, vars: Vec::new(), body: Vec::new(), locals: Vec::new(), local_ty: &k.locals, loops: Vec::new(), done: false, kc: None, fast: k.fast };
     g.locals = k.locals.iter().map(|t| g.new_var(t)).collect::<Vec<u32>>();
     let gv = g.val(Load, v3, &[gid]);
     let item = g.val(CompositeExtract, u, &[gv, 0]);

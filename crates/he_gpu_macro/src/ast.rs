@@ -225,8 +225,11 @@ pub struct Fn {
     pub locals: Vec<Ty>,
 }
 
+#[derive(Clone)]
 pub struct Kernel {
     pub name: String,
+    /// `math = fast`: the device's own `/` and `sqrt`, f64 as pairs of f32 (pair.rs)
+    pub fast: bool,
     pub vis: proc_macro::TokenStream,
     pub params: Vec<Param>,
     pub body: Block,

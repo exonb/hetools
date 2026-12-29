@@ -577,7 +577,7 @@ pub fn kernel(t: &[T], end: Span) -> Res<Kernel> {
     if give_back(&mut body) {
         params.push(Param { name: BACK.into(), kind: PK::Out, ty: Ty::U32, sp });
     }
-    Ok(Kernel { name, vis: vis_ts, params, body, fns, locals: Vec::new(), sp })
+    Ok(Kernel { name, fast: false, vis: vis_ts, params, body, fns, locals: Vec::new(), sp })
 }
 
 /// the hidden output of a kernel that gives back

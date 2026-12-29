@@ -14,6 +14,7 @@ mod ast;
 mod check;
 mod cpu;
 mod op;
+mod pair;
 mod parse;
 mod prelude;
 mod spv;
@@ -67,8 +68,8 @@ fn attrs(attr: TokenStream) -> Res<Vec<(String, String)>> {
                     Some(TokenTree::Punct(p)) if p.as_char() == '=' => {}
                     _ => return err(i.span(), "expected `name = expression`"),
                 }
-                if !matches!(k.as_str(), "cost" | "order" | "max" | "min" | "cpu") {
-                    return err(i.span(), "attributes: cost, order, max, min, cpu");
+                if !matches!(k.as_str(), "cost" | "order" | "max" | "min" | "cpu" | "math") {
+                    return err(i.span(), "attributes: cost, order, max, min, cpu, math");
                 }
                 key = Some(k);
             }
@@ -87,12 +88,24 @@ fn build(attr: TokenStream, item: TokenStream) -> Res<String> {
     let mut k = parse::kernel(&toks, Span::call_site())?;
     let pre: TokenStream = prelude::SRC.parse().map_err(|_| Error("he_gpu prelude does not tokenize".into(), Span::call_site()))?;
     let mut fns = parse::helpers(&parse::flatten(pre), Span::call_site())?;
+    let npre = fns.len();
     fns.append(&mut k.fns);
     k.fns = fns;
+    k.fast = match get("math").as_deref().map(str::trim) {
+        None | Some("exact") => false,
+        Some("fast") => true,
+        Some(_) => return err(Span::call_site(), "math = exact (the default: both targets give the same bits) or math = fast"),
+    };
     check::kernel(&mut k)?;
-    check::prune(&mut k);
     let lay = spv::layout(&k);
-    let (words, i64_, f64_) = spv::module(&k, &lay)?;
+    // the device's kernel: with math = fast its f64 are pairs of f32; the CPU's stays as written
+    let mut dev = k.clone();
+    if k.fast {
+        pair::lower(&mut dev, npre)?;
+    }
+    check::prune(&mut dev);
+    let (words, i64_, f64_) = spv::module(&dev, &lay)?;
+    check::prune(&mut k);
     let item_fn = cpu::item(&k);
 
     let ps = &k.params;
