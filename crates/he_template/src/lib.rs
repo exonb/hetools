@@ -208,9 +208,23 @@ pub fn section(out: &mut String, name: &str, doc: &str, active: bool, full: bool
 }
 
 /// A YAML scalar (or a list of scalars, joined by commas) as the text a setter takes. A key written without a value (`key:`, YAML null)
-/// is the empty text: the template writes a key whose default is empty that way.
+/// is the empty text: the template writes a key whose default is empty that way. A mapping of names to scalars or lists
+/// (`{MI: [a, b], obese: c}`) is `MI=a|b,obese=c`.
 pub fn yaml_scalar(v: &he_yml::Value) -> Option<String> {
     Some(match v {
+        he_yml::Value::Mapping(m) => {
+            let mut out = Vec::new();
+            for (k, x) in m {
+                let k = yaml_scalar(k)?;
+                let x = match x {
+                    he_yml::Value::Sequence(_) => yaml_scalar(x)?.replace(',', "|"),
+                    he_yml::Value::Mapping(_) => return None,
+                    _ => yaml_scalar(x)?,
+                };
+                out.push(format!("{k}={x}"));
+            }
+            out.join(",")
+        }
         he_yml::Value::Null => String::new(),
         he_yml::Value::String(s) => s.clone(),
         he_yml::Value::Number(n) => n.to_string(),
@@ -223,7 +237,6 @@ pub fn yaml_scalar(v: &he_yml::Value) -> Option<String> {
             })
             .collect::<Vec<_>>()
             .join(","),
-        _ => return None,
     })
 }
 
