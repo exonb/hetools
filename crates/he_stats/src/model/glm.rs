@@ -1,6 +1,6 @@
 //! Binomial / beta-binomial GLMs of one event and the empirical-Bayes dispersion moderation
 //! (devdoc/SPEC_MODEL.md §2–3).
-use super::linalg::{chol_inv, chol_solve, cholesky, weighted_normal};
+use super::linalg::{chol_inv, chol_solve_into, cholesky, cholesky_into, weighted_normal, weighted_normal_into};
 use super::spec::Dm;
 use crate::opt::brent_min;
 use crate::stats::chisq_sf;
@@ -68,10 +68,12 @@ pub fn irls_w(y: &[f64], m: &[f64], off: f64, d: &Dm, rho: f64, pw: Option<&[f64
     let mut eta: Vec<f64> = (0..n).map(|i| (((y[i] + 0.5) / (m[i] + 1.0)) / (1.0 - (y[i] + 0.5) / (m[i] + 1.0))).ln()).collect();
     let mut beta = vec![0.0; p];
     let mut dev_old = f64::INFINITY;
-    let mut l: Vec<f64> = Vec::new();
+    // the buffers of the iterations, made once (a fit is a handful of rows and columns: the allocations cost as much as the steps)
+    let (mut w, mut z) = (vec![0.0; n], vec![0.0; n]);
+    let (mut a, mut b, mut l, mut ys) = (vec![0.0; p * p], vec![0.0; p], vec![0.0; p * p], vec![0.0; p]);
     for _ in 0..50 {
-        let mut w = vec![0.0; n];
-        let mut z = vec![0.0; n];
+        w.fill(0.0);
+        z.fill(0.0);
         for i in 0..n {
             if m[i] <= 0.0 {
                 continue;
@@ -81,9 +83,11 @@ pub fn irls_w(y: &[f64], m: &[f64], off: f64, d: &Dm, rho: f64, pw: Option<&[f64
             w[i] = m[i] * v / (1.0 + (m[i] - 1.0) * rho) * pwi(i);
             z[i] = eta[i] - off + (y[i] / m[i] - mu) / v;
         }
-        let (a, b) = weighted_normal(&d.x, n, p, &w, &z, RIDGE);
-        l = cholesky(&a, p)?;
-        beta = chol_solve(&l, p, &b);
+        weighted_normal_into(&d.x, n, p, &w, &z, RIDGE, &mut a, &mut b);
+        if !cholesky_into(&a, p, &mut l) {
+            return None;
+        }
+        chol_solve_into(&l, p, &b, &mut ys, &mut beta);
         let mut dev = 0.0;
         for i in 0..n {
             eta[i] = xb(d, i, &beta) + off;
@@ -99,7 +103,7 @@ pub fn irls_w(y: &[f64], m: &[f64], off: f64, d: &Dm, rho: f64, pw: Option<&[f64
         }
     }
     // final weights for the covariance and the Pearson statistic
-    let mut w = vec![0.0; n];
+    w.fill(0.0);
     let (mut pearson, mut r2, mut mm) = (0.0, 0.0, 0.0);
     for i in 0..n {
         if m[i] <= 0.0 {

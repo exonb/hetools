@@ -23,6 +23,12 @@ pub fn rank(x: &[f64], n: usize, p: usize) -> usize {
 /// Cholesky factor (lower, row-major p x p) of a symmetric positive definite matrix.
 pub fn cholesky(a: &[f64], p: usize) -> Option<Vec<f64>> {
     let mut l = vec![0.0; p * p];
+    cholesky_into(a, p, &mut l).then_some(l)
+}
+
+/// `cholesky` into `l` (p x p, overwritten); false: not positive definite.
+pub fn cholesky_into(a: &[f64], p: usize, l: &mut [f64]) -> bool {
+    l[..p * p].fill(0.0);
     for i in 0..p {
         for j in 0..=i {
             let mut s = a[i * p + j];
@@ -31,7 +37,7 @@ pub fn cholesky(a: &[f64], p: usize) -> Option<Vec<f64>> {
             }
             if i == j {
                 if !(s > 1e-300) {
-                    return None;
+                    return false;
                 }
                 l[i * p + i] = s.sqrt();
             } else {
@@ -39,12 +45,18 @@ pub fn cholesky(a: &[f64], p: usize) -> Option<Vec<f64>> {
             }
         }
     }
-    Some(l)
+    true
 }
 
 /// Solve L Lᵀ x = b.
 pub fn chol_solve(l: &[f64], p: usize, b: &[f64]) -> Vec<f64> {
-    let mut y = vec![0.0; p];
+    let (mut y, mut x) = (vec![0.0; p], vec![0.0; p]);
+    chol_solve_into(l, p, b, &mut y, &mut x);
+    x
+}
+
+/// `chol_solve` into `x` (`y`: scratch of p).
+pub fn chol_solve_into(l: &[f64], p: usize, b: &[f64], y: &mut [f64], x: &mut [f64]) {
     for i in 0..p {
         let mut s = b[i];
         for k in 0..i {
@@ -52,7 +64,6 @@ pub fn chol_solve(l: &[f64], p: usize, b: &[f64]) -> Vec<f64> {
         }
         y[i] = s / l[i * p + i];
     }
-    let mut x = vec![0.0; p];
     for i in (0..p).rev() {
         let mut s = y[i];
         for k in i + 1..p {
@@ -60,7 +71,6 @@ pub fn chol_solve(l: &[f64], p: usize, b: &[f64]) -> Vec<f64> {
         }
         x[i] = s / l[i * p + i];
     }
-    x
 }
 
 /// Inverse from the Cholesky factor.
@@ -79,8 +89,16 @@ pub fn chol_inv(l: &[f64], p: usize) -> Vec<f64> {
 
 /// Xᵀ W X (+ ridge on the diagonal except the intercept column 0) and Xᵀ W z.
 pub fn weighted_normal(x: &[f64], n: usize, p: usize, w: &[f64], z: &[f64], ridge: f64) -> (Vec<f64>, Vec<f64>) {
-    let mut a = vec![0.0; p * p];
-    let mut b = vec![0.0; p];
+    let (mut a, mut b) = (vec![0.0; p * p], vec![0.0; p]);
+    weighted_normal_into(x, n, p, w, z, ridge, &mut a, &mut b);
+    (a, b)
+}
+
+/// `weighted_normal` into `a` (p x p) and `b` (p), both overwritten.
+#[allow(clippy::too_many_arguments)]
+pub fn weighted_normal_into(x: &[f64], n: usize, p: usize, w: &[f64], z: &[f64], ridge: f64, a: &mut [f64], b: &mut [f64]) {
+    a[..p * p].fill(0.0);
+    b[..p].fill(0.0);
     for i in 0..n {
         if w[i] <= 0.0 {
             continue;
@@ -102,7 +120,6 @@ pub fn weighted_normal(x: &[f64], n: usize, p: usize, w: &[f64], z: &[f64], ridg
     for j in 1..p {
         a[j * p + j] += ridge;
     }
-    (a, b)
 }
 
 /// Eigenvalues (largest first) and unit eigenvectors of a symmetric n x n matrix (cyclic Jacobi rotations)
