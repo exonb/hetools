@@ -1,0 +1,11 @@
+[package]
+name = "he_cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command lines without a framework: positional words, options with values, named switches, help from the doc comment"
+
+[lints]
+workspace = true
+
+[dependencies]

@@ -1,0 +1,23 @@
+[package]
+name = "he_ref"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reference genome files as he_block files built next to their sources on first use and memory-mapped: the sequence of a FASTA (2-bit, N and soft-mask runs) and the annotation of a GTF (Ensembl, with NCBI RefSeq merged in)"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_block = { workspace = true }
+he_cli = { workspace = true }
+he_gtf = { workspace = true }
+he_hash = { workspace = true }
+he_iv = { workspace = true }
+he_par = { workspace = true }
+he_seq = { workspace = true }
+he_yml = { workspace = true }
+he_zip = { workspace = true }
+
+[build-dependencies]
+he_schema = { workspace = true }

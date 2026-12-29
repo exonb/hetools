@@ -76,6 +76,10 @@ name = "he_block"
 version = "0.1.0"
 
 [[package]]
+name = "he_cli"
+version = "0.1.0"
+
+[[package]]
 name = "he_csv"
 version = "0.1.0"
 dependencies = [
@@ -234,6 +238,22 @@ dependencies = [
 [[package]]
 name = "he_rec_derive"
 version = "0.1.0"
+
+[[package]]
+name = "he_ref"
+version = "0.1.0"
+dependencies = [
+ "he_block",
+ "he_cli",
+ "he_gtf",
+ "he_hash",
+ "he_iv",
+ "he_par",
+ "he_schema",
+ "he_seq",
+ "he_yml",
+ "he_zip",
+]
 
 [[package]]
 name = "he_schema"

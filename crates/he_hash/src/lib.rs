@@ -1,8 +1,11 @@
 //! `AHashMap` / `AHashSet` (the names the code used with ahash): std `HashMap` / `HashSet` with a fixed Fx-style hasher (the
 //! word-at-a-time multiply of rustc's FxHasher, finished by a mixing step so that every bit of the result depends on the input).
 //! No random seed: iteration order is the same on every build and platform. Not for untrusted keys (no DoS resistance).
+//! [`Fp`]: a stable fingerprint (FNV-1a over tagged parts: names, numbers, file identities) for caches.
 //! [`Md5`]: the MD5 of a stream, for file identities that `md5sum` can check.
 //! [`ShardInterner`] (feature `par`): dense ids for keys interned in parallel batches.
+pub mod fp;
+pub use fp::Fp;
 pub mod md5;
 pub mod pool;
 pub use md5::{md5_hex, Md5};

@@ -1,6 +1,6 @@
 //! 2-bit packing: A0 C1 G2 T3, four bases a byte. `Msb`: base i at bits `6 - 2 (i % 4)` (UCSC-like, read byte by byte);
 //! `Lsb`: base i at bits `2 (i % 4)` (eight bytes read as one little-endian u64 hold 32 bases in order). Anything but ACGT is
-//! stored as A plus an N run; lower case is a soft-mask run. Runs are sorted half-open `(start, end)`.
+//! stored as A plus an N run; lower case is a soft-mask run. Runs are sorted half-open `[start, end]` pairs (arrays: a flat `u32` column is `as_chunks::<2>()` of it).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Order {
@@ -8,7 +8,7 @@ pub enum Order {
     Lsb,
 }
 
-pub type Run = (u32, u32);
+pub type Run = [u32; 2];
 
 #[inline(always)]
 fn shift(o: Order, i: usize) -> u32 {
@@ -31,8 +31,8 @@ pub fn code(c: u8) -> Option<u8> {
 
 fn push(v: &mut Vec<Run>, i: u32) {
     match v.last_mut() {
-        Some((_, e)) if *e == i => *e += 1,
-        _ => v.push((i, i + 1)),
+        Some([_, e]) if *e == i => *e += 1,
+        _ => v.push([i, i + 1]),
     }
 }
 
@@ -70,8 +70,8 @@ pub fn decode(packed: &[u8], o: Order, start: usize, end: usize, n: &[Run], soft
 
 /// The runs clipped to `[start, end)`: `f(s, e)`.
 pub fn for_runs(runs: &[Run], start: usize, end: usize, mut f: impl FnMut(usize, usize)) {
-    let first = runs.partition_point(|&(_, e)| e as usize <= start);
-    for &(s, e) in &runs[first..] {
+    let first = runs.partition_point(|&[_, e]| e as usize <= start);
+    for &[s, e] in &runs[first..] {
         let (s, e) = (s as usize, e as usize);
         if s >= end {
             break;
@@ -91,7 +91,7 @@ mod tests {
             let (p, n, m) = encode(s, o);
             assert_eq!(decode(&p, o, 0, s.len(), &n, &m), want);
             assert_eq!(decode(&p, o, 3, 9, &n, &m), b"TNNacg");
-            assert_eq!(n, [(4, 6), (15, 16)]);
+            assert_eq!(n, [[4, 6], [15, 16]]);
         }
         assert_eq!(encode(b"ACGT", Order::Msb).0, [0b00_01_10_11]);
         assert_eq!(encode(b"ACGT", Order::Lsb).0, [0b11_10_01_00]);

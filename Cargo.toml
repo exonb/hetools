@@ -16,6 +16,7 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # distributions and special functions only: without nalgebra / rand (wasm)
 statrs = { version = "0.18", default-features = false }
 he_hash = { path = "crates/he_hash" }
+he_cli = { path = "crates/he_cli" }
 he_par = { path = "crates/he_par" }
 he_csv = { path = "crates/he_csv" }
 he_yml = { path = "crates/he_yml" }
@@ -41,6 +42,7 @@ he_align = { path = "crates/he_align" }
 he_iv = { path = "crates/he_iv" }
 he_gtf = { path = "crates/he_gtf" }
 he_seq = { path = "crates/he_seq" }
+he_ref = { path = "crates/he_ref" }
 he_http = { path = "crates/he_http" }
 he_pg = { path = "crates/he_pg" }
 he_rec = { path = "crates/he_rec" }
