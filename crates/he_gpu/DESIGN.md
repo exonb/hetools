@@ -70,9 +70,10 @@ A call is n items. The GPU and the pool work on the same call at the same time, 
 
 The lane is one thread that owns the device. It keeps SLOTS (3) sets of buffers and command buffers: while the device runs
 one chunk the lane packs the next one straight into another slot's mapped memory, and the pool finishes a third. A slot is
-packed again only when every piece read from it is gone. Packing is serial on the lane (rag slices once each, deduplicated
-by address, records, uniforms): a few hundred ns an item, under what any kernel worth a GPU costs on the device; it does
-not compete with the pool for threads.
+packed again only when every piece read from it is gone. Packing is serial on the lane (rag slices once each,
+deduplicated by address, records, uniforms) and does not compete with the pool for threads. It costs a few hundred ns an
+item, as much as a light kernel takes on the device (measured: 0.48 us beside 0.45 us for a read's seeds), so many small
+items are better passed as fewer, larger ones.
 
 Chunk size: the first chunk of a kernel is FIRST items (to measure it); then about TARGET_S of the whole chunk's time
 (packing to results) at the measured rate, at least FILL items, never past HARD_S (the driver's watchdog), the scratch /
