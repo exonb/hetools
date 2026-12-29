@@ -213,6 +213,7 @@ name = "he_nbglm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "he_gpu",
  "he_math",
  "he_par",
  "libm",

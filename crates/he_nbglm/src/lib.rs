@@ -25,6 +25,28 @@ use anyhow::{bail, Result};
 pub use norm::{log_geo_means, size_factor_of, size_factors};
 pub use results::FILTER_ALPHA;
 
+static GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the dispersion searches of the general designs may use a GPU beside the pool (`peak`), for the program's setting; off
+/// until it is called, and then no driver is loaded. On, a device is looked for, and without a usable one the pool does all as when
+/// off. The peaks of the device are the pool's within about 1e-6 in ln alpha where they are well defined, not the same bits.
+pub fn use_gpu(on: bool) {
+    GPU.store(on, std::sync::atomic::Ordering::Relaxed);
+    if on {
+        // starts opening the device
+        he_gpu::present();
+    }
+}
+
+fn gpu_on() -> bool {
+    GPU.load(std::sync::atomic::Ordering::Relaxed) && he_gpu::present()
+}
+
+/// The device in use, None when off or without a usable one (waits for it to open).
+pub fn gpu() -> Option<String> {
+    gpu_on().then(he_gpu::device).flatten()
+}
+
 /// Smallest dispersion considered.
 pub const MIN_DISP: f64 = 1e-8;
 /// Means are floored here while dispersions are estimated, and in the information of the coefficients.

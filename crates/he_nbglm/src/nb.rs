@@ -1,12 +1,14 @@
-//! The negative-binomial model of one gene: Cox–Reid adjusted profile likelihood of the dispersion, a bounded 1-D maximiser, and the
-//! fit of the group means of a one-factor model.
+//! The negative-binomial model of one gene: Cox–Reid adjusted profile likelihood of the dispersion, the search for the zero of its
+//! slope, and the fit of the group means of a one-factor model.
 //!
 //! Notation: y = counts of the m samples, mu = their means, alpha = dispersion (variance mu + alpha mu²), X = m×p design matrix
 //! (column-major), coefficients on the natural-log scale inside this module.
 
 use he_gpu::Resident;
 
-use crate::util::{lgamma, logdet_mut, par_map, xtwx_into};
+use crate::peak::saturated;
+use crate::util::{lgamma, logdet_mut, logdet_slope_mut, par_map, xtwx_into};
+use he_math::function::gamma::digamma;
 
 /// Points of the dispersion grid.
 pub const GRID: usize = 40;
@@ -58,32 +60,27 @@ impl Grid {
     }
 }
 
-/// The counts' part of the likelihood of every row over the grid. It does not depend on the design, so one table serves every design
-/// fitted on the same counts (permuted labels).
+/// What every design fitted on the same counts shares (permuted labels): the counts' part of the likelihood of every row over the
+/// grid, and on the GPU, when one may be used (`use_gpu`), the counts and their saturated likelihood (`peak::saturated`).
 pub struct CountGrid {
     pub grid: Grid,
     pub n: usize,
     pub m: usize,
-    /// both kept on the GPU as well, when there is one, for every design's searches
-    pub rows: Resident<f64>,
-    pub counts: Resident<f64>,
+    pub rows: Vec<[f64; GRID]>,
+    pub device: Option<(Resident<f64>, Resident<f32>)>,
 }
 
 impl CountGrid {
     /// `counts`: n rows x m samples, column-major.
     pub fn new(counts: &[f64], n: usize, m: usize, threads: usize) -> Self {
         let grid = Grid::of(m);
-        let rows = par_map(threads, n, |i| {
-            let y: Vec<f64> = (0..m).map(|j| counts[i + n * j]).collect();
-            grid.counts_part(&y)
+        let row = |i: usize| -> Vec<f64> { (0..m).map(|j| counts[i + n * j]).collect() };
+        let rows = par_map(threads, n, |i| grid.counts_part(&row(i)));
+        let device = (threads > 1 && crate::gpu_on()).then(|| {
+            let sat = par_map(threads, n, |i| saturated(&grid, &rows[i], &row(i)));
+            (Resident::new(counts.to_vec()), Resident::new(sat.into_flattened()))
         });
-        CountGrid { grid, n, m, rows: Resident::new(rows.into_flattened()), counts: Resident::new(counts.to_vec()) }
-    }
-}
-
-impl CountGrid {
-    pub fn row(&self, i: usize) -> &[f64; GRID] {
-        self.rows[i * GRID..].first_chunk().expect("a row of the table")
+        CountGrid { grid, n, m, rows, device }
     }
 }
 
@@ -98,12 +95,29 @@ pub struct Profile<'a> {
     sum_y_ln_mu: f64,
     w: Vec<f64>,
     a: Vec<f64>,
+    dw: Vec<f64>,
+    d: Vec<f64>,
+}
+
+/// (e - ln(1 + e)) / e²
+fn bend(e: f64) -> f64 {
+    if e.abs() < 0.03 {
+        0.5 - e * (1.0 / 3.0 - e * (0.25 - e * (0.2 - e * (1.0 / 6.0 - e * (1.0 / 7.0 - e * (0.125 - e / 9.0))))))
+    } else {
+        (e - e.ln_1p()) / (e * e)
+    }
+}
+
+/// ln z - 1 / 2z - ψ(z) for z >= 12
+fn tail(z: f64) -> f64 {
+    let s = 1.0 / (z * z);
+    s * (1.0 / 12.0 - s * (1.0 / 120.0 - s * (1.0 / 252.0 - s * (1.0 / 240.0 - s / 132.0))))
 }
 
 impl<'a> Profile<'a> {
     pub fn new(y: &'a [f64], mu: &'a [f64], x: &'a [f64], p: usize) -> Self {
         let sum_y_ln_mu = y.iter().zip(mu).filter(|(&y, _)| y > 0.0).map(|(y, u)| y * u.ln()).sum();
-        Profile { y, mu, x, p, sum_y: y.iter().sum(), sum_y_ln_mu, w: vec![0.0; y.len()], a: vec![0.0; p * p] }
+        Profile { y, mu, x, p, sum_y: y.iter().sum(), sum_y_ln_mu, w: vec![0.0; y.len()], a: vec![0.0; p * p], dw: vec![0.0; y.len()], d: vec![0.0; p * p] }
     }
     /// All but the counts' part (`Point::counts_part`).
     pub fn rest(&mut self, t: &Point) -> f64 {
@@ -116,79 +130,72 @@ impl<'a> Profile<'a> {
         xtwx_into(self.x, &self.w, self.w.len(), self.p, &mut self.a);
         t.a * self.sum_y + self.sum_y_ln_mu - s - 0.5 * logdet_mut(&mut self.a, self.p)
     }
-    pub fn at(&mut self, a: f64) -> f64 {
-        let t = Point::at(a);
-        t.counts_part(self.y) + self.rest(&t)
+    /// Slope of the likelihood in a = ln alpha, without a difference of large numbers. A sample's log likelihood is the saturated one
+    /// (mean = count) less half its deviance; with h = 1 / (1 + alpha mu) and e = alpha (y - mu) h their slopes are
+    ///     r (ln(1 + y / r) - ψ(r + y) + ψ(r))  and  alpha ((y - mu) h)² (e - ln(1 + e)) / e².
+    pub fn slope(&mut self, a: f64) -> f64 {
+        let alpha = a.exp();
+        let r = 1.0 / alpha;
+        let far = r >= 12.0;
+        let base = if far { tail(r) } else { digamma(r) };
+        let mut s = 0.0;
+        for (j, (&y, &u)) in self.y.iter().zip(self.mu).enumerate() {
+            let h = 1.0 / (1.0 + alpha * u);
+            let dh = (y - u) * h;
+            s += alpha * dh * dh * bend(alpha * dh);
+            if y > 0.0 {
+                let ay = alpha * y;
+                s += if far { -(0.5 * ay / (1.0 + ay)) - r * (base - tail(r + y)) } else { r * (ay.ln_1p() - digamma(r + y) + base) };
+            }
+            self.w[j] = u * h;
+            self.dw[j] = -(alpha * self.w[j] * self.w[j]);
+        }
+        xtwx_into(self.x, &self.w, self.w.len(), self.p, &mut self.a);
+        xtwx_into(self.x, &self.dw, self.w.len(), self.p, &mut self.d);
+        s - 0.5 * logdet_slope_mut(&mut self.a, &mut self.d, self.p)
     }
 }
 
-/// Maximum of `f` from the best point (x, f(x)) of an even grid of width `step` on [lo, hi]: Brent's method (parabolic steps,
-/// golden-section ones where a parabola does not fit) between the point's neighbours, to the same width as a golden-section search
-/// (1e-7) in a fraction of the evaluations: the objectives are smooth near their optimum.
-pub fn refine(mut f: impl FnMut(f64) -> f64, best: (f64, f64), step: f64, lo: f64, hi: f64) -> f64 {
-    const CG: f64 = 0.381_966_011_250_105_1;
-    const TOL: f64 = 2.5e-8;
-    let (mut a, mut b) = ((best.0 - step).max(lo), (best.0 + step).min(hi));
-    // minimise -f from the grid's best point
-    let (mut x, mut w, mut v) = (best.0, best.0, best.0);
-    let (mut fx, mut fw, mut fv) = (-best.1, -best.1, -best.1);
-    let (mut d, mut e) = (0.0f64, 0.0f64);
-    for _ in 0..200 {
-        let xm = 0.5 * (a + b);
-        let tol2 = 2.0 * TOL;
-        if (x - xm).abs() <= tol2 - 0.5 * (b - a) {
+/// The peak next to the grid point `x0` from the slope `f` of the objective: uphill grid step by grid step to the first change of sign
+/// (the end of the grid if there is none), then a bracketing secant (Anderson & Bjorck 1973). A zero of the slope is known to the
+/// rounding of the slope over the curvature, where comparing values of the objective stops at the square root of its rounding.
+pub fn climb(mut f: impl FnMut(f64) -> f64, x0: f64, g: &Grid) -> f64 {
+    const TOL: f64 = 1e-11;
+    let (mut x0, mut g0) = (x0, f(x0));
+    let up = g0 > 0.0;
+    let (mut x1, mut g1);
+    loop {
+        if g0 == 0.0 {
+            return x0;
+        }
+        x1 = if up { x0 + g.step } else { x0 - g.step }.clamp(g.lo, g.hi);
+        if x1 == x0 {
+            return x0;
+        }
+        g1 = f(x1);
+        if (g1 > 0.0) != up {
             break;
         }
-        let golden = |x: f64| if x >= xm { a - x } else { b - x };
-        if e.abs() > TOL {
-            let r = (x - w) * (fx - fv);
-            let mut q = (x - v) * (fx - fw);
-            let mut pp = (x - v) * q - (x - w) * r;
-            q = 2.0 * (q - r);
-            if q > 0.0 {
-                pp = -pp;
-            } else {
-                q = -q;
-            }
-            let e_old = e;
-            e = d;
-            if pp.abs() >= (0.5 * q * e_old).abs() || pp <= q * (a - x) || pp >= q * (b - x) {
-                e = golden(x);
-                d = CG * e;
-            } else {
-                d = pp / q;
-                let u = x + d;
-                if u - a < tol2 || b - u < tol2 {
-                    d = TOL.copysign(xm - x);
-                }
-            }
-        } else {
-            e = golden(x);
-            d = CG * e;
-        }
-        let u = if d.abs() >= TOL { x + d } else { x + TOL.copysign(d) };
-        let fu = -f(u);
-        if fu <= fx {
-            if u >= x {
-                a = x;
-            } else {
-                b = x;
-            }
-            (v, fv, w, fw, x, fx) = (w, fw, x, fx, u, fu);
-        } else {
-            if u < x {
-                a = u;
-            } else {
-                b = u;
-            }
-            if fu <= fw || w == x {
-                (v, fv, w, fw) = (w, fw, u, fu);
-            } else if fu <= fv || v == x || v == w {
-                (v, fv) = (u, fu);
-            }
-        }
+        (x0, g0) = (x1, g1);
     }
-    x
+    for _ in 0..100 {
+        if g1 == 0.0 {
+            break;
+        }
+        let next = x1 - g1 * (x1 - x0) / (g1 - g0);
+        if (next - x1).abs() < TOL || !next.is_finite() {
+            return if next.is_finite() { next } else { x1 };
+        }
+        let v = f(next);
+        if (v > 0.0) == (g1 > 0.0) {
+            let s = 1.0 - v / g1;
+            g0 *= if s > 0.0 { s } else { 0.5 };
+        } else {
+            (x0, g0) = (x1, g1);
+        }
+        (x1, g1) = (next, v);
+    }
+    x1
 }
 
 pub struct Glm {
@@ -358,11 +365,21 @@ mod tests {
         let (x, p) = two_groups();
         let y = [5.0, 30.0, 12.0, 60.0, 20.0, 45.0];
         let mu = [47.0 / 3.0, 47.0 / 3.0, 47.0 / 3.0, 125.0 / 3.0, 125.0 / 3.0, 125.0 / 3.0];
-        let f = |a: f64| Profile::new(&y, &mu, &x, p).at(a);
         let g = Grid::of(6);
-        let a = refine(f, g.best(g.pts.iter().map(|t| f(t.a))), g.step, g.lo, g.hi);
-        let h = 1e-4;
-        assert!(f(a) >= f(a + h) && f(a) >= f(a - h));
+        let f = |a: f64| {
+            let t = Point::at(a);
+            t.counts_part(&y) + Profile::new(&y, &mu, &x, p).rest(&t)
+        };
+        let slope = |a: f64| Profile::new(&y, &mu, &x, p).slope(a);
+        // both forms of the slope (r above and below 12) against the likelihood
+        for a in [-6.0, -3.0, -1.0, 0.5, 2.0] {
+            let d = (f(a + 1e-4) - f(a - 1e-4)) / 2e-4;
+            assert!((d - slope(a)).abs() < 1e-7 * (1.0 + d.abs()), "{a}: {d} {}", slope(a));
+        }
+        let a = climb(slope, g.best(g.pts.iter().map(|t| f(t.a))).0, &g);
+        assert!(slope(a - 1e-9) > 0.0 && slope(a + 1e-9) < 0.0);
+        // from any point of the grid of one peak
+        assert!((climb(slope, g.lo, &g) - a).abs() < 1e-10 && (climb(slope, g.hi, &g) - a).abs() < 1e-10);
         assert!(a.exp() > 0.05 && a.exp() < 2.0, "{}", a.exp());
     }
 }

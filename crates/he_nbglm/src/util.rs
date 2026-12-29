@@ -134,6 +134,25 @@ pub fn logdet_mut(a: &mut [f64], p: usize) -> f64 {
     (0..p).map(|i| 2.0 * a[i * p + i].ln()).sum()
 }
 
+/// tr(A⁻¹ D), the derivative of ln det A along D, for symmetric A (positive definite) and D by elimination of their lower triangles
+/// (both overwritten).
+pub fn logdet_slope_mut(a: &mut [f64], d: &mut [f64], p: usize) -> f64 {
+    let mut s = 0.0;
+    for c in 0..p {
+        let (piv, dp) = (a[c * p + c], d[c * p + c]);
+        s += dp / piv;
+        for e in c + 1..p {
+            let f = a[e * p + c] / piv;
+            let df = (d[e * p + c] - f * dp) / piv;
+            for h in c + 1..=e {
+                a[e * p + h] -= f * a[h * p + c];
+                d[e * p + h] -= df * a[h * p + c] + f * d[h * p + c];
+            }
+        }
+    }
+    s
+}
+
 /// Xᵀ diag(w) X for X stored m×p column-major.
 pub fn xtwx(x: &[f64], w: &[f64], m: usize, p: usize) -> Vec<f64> {
     let mut a = vec![0.0; p * p];

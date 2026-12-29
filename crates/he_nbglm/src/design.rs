@@ -340,7 +340,7 @@ pub fn fit_design_on(d: &DesignData, table: Option<&CountGrid>, threads: usize, 
     let groups_only = ncell == p;
     let glm_mu = |i: usize, a: f64| -> Vec<f64> { irls(&row(&d.counts, i), &row(&nf, i), &d.x, m, p, a).2.iter().map(|u| u.max(MIN_MU)).collect() };
     let mus0: Vec<f64> = util::par_map(threads, n, |i| if groups_only || !nz[i] { linear_mu(&row(&d.counts, i), &row(&nf, i), &d.x, m, p) } else { glm_mu(i, 0.1) }).concat();
-    let search = disp::Search { table, nz: &nz, mu: &[], x: &d.x, p };
+    let search = disp::Search { table, counts: &d.counts, nz: &nz, mu: &[], x: &d.x, p };
     let (est0, shape0) = disp::Search { mu: &mus0, ..search }.estimate(threads);
     let (mus, gene_est, shape) = if groups_only {
         (mus0, est0, shape0)
