@@ -125,3 +125,28 @@ pub fn shared(check: &'static str, what: &str, v: &[f64]) -> Finding {
 pub fn sample_value(sample: &str, check: &'static str, value: f64, note: String) -> Finding {
     Finding { stage: "sample", scope: Scope::Sample(sample.into()), check, value, limit: f64::NAN, level: Level::Info, note }
 }
+
+/// Mouse genes whose change between groups is first a question of the background, with what to check (mouse gene names: a human
+/// NNT is not one). C57BL/6J carries a deletion of Nnt exons 7-11 that C57BL/6N does not (GRCm39 is 6J: a 6N transcript runs into
+/// exons the reference lacks, so the junctions and the expression of Nnt move).
+pub const SUBSTRAIN_MARKERS: [(&str, &str); 1] = [("Nnt", "C57BL/6J lacks Nnt exons 7-11, C57BL/6N keeps them: check whether the compared samples mix 6J and 6N backgrounds")];
+
+/// A test whose calls hold a substrain marker gene (`SUBSTRAIN_MARKERS`): one warning per marker, `value` its calls among `genes`
+/// (the called rows' gene names, a name once per call; `A;B` lists and GTF quotes read). Nothing is checked beyond the calls the
+/// test made.
+pub fn substrain<'a>(test: &str, stage: &'static str, genes: impl IntoIterator<Item = &'a str>) -> Vec<Finding> {
+    let mut n = [0usize; SUBSTRAIN_MARKERS.len()];
+    for g in genes {
+        for (k, (m, _)) in SUBSTRAIN_MARKERS.iter().enumerate() {
+            if g.split([';', ',']).any(|x| x.trim().trim_matches('"') == *m) {
+                n[k] += 1;
+            }
+        }
+    }
+    SUBSTRAIN_MARKERS
+        .iter()
+        .zip(n)
+        .filter(|x| x.1 > 0)
+        .map(|((m, why), k)| Finding { stage, scope: Scope::Test(test.into()), check: "substrain_marker", value: k as f64, limit: f64::NAN, level: Level::Warn, note: format!("{m} called ({k}): {why}") })
+        .collect()
+}
