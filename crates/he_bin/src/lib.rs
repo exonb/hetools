@@ -75,6 +75,7 @@ impl Enc {
         self.u64(v.to_bits())
     }
     put_col!(u8s, u8);
+    put_col!(i16s, i16);
     put_col!(u32s, u32);
     put_col!(u64s, u64);
     put_col!(i64s, i64);
@@ -141,6 +142,7 @@ impl<'a> Dec<'a> {
         Ok(f64::from_bits(self.u64()?))
     }
     get_col!(u8s, u8);
+    get_col!(i16s, i16);
     get_col!(u32s, u32);
     get_col!(u64s, u64);
     get_col!(i64s, i64);

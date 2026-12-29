@@ -136,6 +136,13 @@ impl Lfdr {
         Some(Lfdr { knots, ..Self::from_counts(r, n, top)? })
     }
 
+    /// `of` from score histograms: real units per bin (`crate::nlp_bin` of their p, `NLP_BINS` + 1 bins) and the null units expected
+    /// per bin (the permutations' counts over their number): for tests of millions of units, whose permutations are counted as they
+    /// are made rather than kept
+    pub fn of_hist(real: Vec<u32>, null: Vec<f64>) -> Option<Lfdr> {
+        Self::from_counts(real, null, NLP_BINS)
+    }
+
     /// The posterior from the real units per score bin (`r`) and the null units expected there (`n`), bins up to `top`: runs of bins
     /// from the most significant down, each closed once it holds a real unit, the ratio pooled to be non-decreasing towards the larger p
     /// and kept <= 1. Shared by the permutation posterior and the empirical null (`crate::empirical`).
