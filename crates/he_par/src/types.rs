@@ -69,6 +69,8 @@ pub struct Shared {
     pub(crate) pending: [AtomicUsize; LANES],
     /// threads of the pool parked now or about to park (`Slot::park`): a push looks for one to wake only when there are some
     pub(crate) parked: AtomicUsize,
+    /// threads waiting inside a main-line stage (`Pool::help_until`): they take no `LOW` task meanwhile, unless every thread is one
+    pub(crate) picky: AtomicUsize,
     /// the next thread's queue `push_many` deals to
     pub(crate) rr: AtomicUsize,
     /// the pool stops
@@ -92,7 +94,7 @@ pub struct Slot {
     pub(crate) q: Mutex<[VecDeque<Job>; LANES]>,
     /// tasks in `q` (all lanes; may lag behind `q` for a moment): a thread looking for work skips an empty slot without its lock
     pub(crate) n: AtomicUsize,
-    /// the slot's thread parked: `AWAKE`, `IDLE` (waits for a task) or `HELPING` (waits for a condition, runs tasks meanwhile); a
+    /// the slot's thread parked: `AWAKE`, `IDLE` (waits for a task), `HELPING` (waits for a condition, runs tasks meanwhile) or `PICKY` (as `HELPING`, no `LOW` task); a
     /// waker that takes it back to `AWAKE` unparks the thread, so each sleeper is woken alone and no lock is taken on either side
     pub(crate) park: AtomicU8,
     pub(crate) thread: std::sync::OnceLock<std::thread::Thread>,

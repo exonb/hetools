@@ -94,7 +94,9 @@ impl Pool {
         // done (`done` == k, counted after each call returns, also on a panic); a runner that runs later claims nothing and touches
         // only the shared counters it owns a share of.
         let fp: &'static (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(fr) };
-        fn run(st: &St, k: usize, f: &(dyn Fn(usize) + Sync), pool: &Pool) {
+        // a runner that a waiting thread took up (`pool::helping`) does one index, then queues a new runner for the rest and gives
+        // the thread back: else the thread stays in this loop until every index is claimed, and what it waits for waits as long
+        fn run(st: &std::sync::Arc<St>, k: usize, f: &'static (dyn Fn(usize) + Sync), g: &Group, yields: bool) {
             loop {
                 let i = st.next.fetch_add(1, Ordering::Relaxed);
                 if i >= k {
@@ -104,21 +106,27 @@ impl Pool {
                     st.panic.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(p);
                 }
                 if st.done.fetch_add(1, Ordering::AcqRel) + 1 == k {
-                    pool.wake();
+                    g.pool().wake();
+                }
+                if yields && crate::pool::helping() && st.next.load(Ordering::Relaxed) < k {
+                    let (st, g2) = (st.clone(), g.clone());
+                    g.spawn(JOIN, "claim", move || run(&st, k, f, &g2, true));
+                    break;
                 }
             }
         }
         let inline = self.me().is_some();
         let runners = k.min(self.width()) - usize::from(inline);
-        self.group().spawn_many(
+        let g = self.group();
+        g.spawn_many(
             JOIN,
             "claim",
             (0..runners).map(|_| {
-                let (st, pool) = (st.clone(), self.clone());
-                move || run(&st, k, fp, &pool)
+                let (st, g2) = (st.clone(), g.clone());
+                move || run(&st, k, fp, &g2, true)
             }),
         );
-        run(&st, k, fp, self);
+        run(&st, k, fp, &g, false);
         self.help_until(|| st.done.load(Ordering::Acquire) == k);
         let panicked = st.panic.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(p) = panicked {

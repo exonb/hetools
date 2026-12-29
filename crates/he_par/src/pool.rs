@@ -29,12 +29,21 @@ thread_local! {
     static NESTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// the stage this thread works in now, and since when (None: asleep, or never in a stage)
     static STAGE: std::cell::Cell<(StageOf, Option<Instant>)> = std::cell::Cell::new((StageOf::default(), None));
+    /// picky waits (`Pool::help_until`) this thread is inside: counted once per thread in `Shared::picky`
+    static PICKY_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// tasks this thread runs while it waits for something else (`Pool::help_until`), one inside the other
+    static HELP_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// this thread's record of the stages (registered in `TIMES` on first use)
     static MINE: StageTimes = {
         let t: StageTimes = Default::default();
         TIMES.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
         t
     };
+}
+
+/// This thread runs a task while it waits for another (`help_until`): a long task should give the thread back soon (`Pool::claim`).
+pub(crate) fn helping() -> bool {
+    HELP_DEPTH.with(|d| d.get() > 0)
 }
 
 /// the stage records of every thread that worked in a stage
@@ -136,17 +145,40 @@ const YIELDS: usize = 16;
 pub(crate) const AWAKE: u8 = 0;
 pub(crate) const IDLE: u8 = 1;
 pub(crate) const HELPING: u8 = 2;
+pub(crate) const PICKY: u8 = 3;
+/// the highest lane a picky waiter takes
+const PICKY_CAP: Lane = LOW - 1;
+
+/// One thread's part in `Shared::picky` while it waits in a main-line stage; let go on the way out (also on a panic).
+struct PickyWait<'a>(&'a AtomicUsize);
+
+impl<'a> PickyWait<'a> {
+    fn enter(n: &'a AtomicUsize) -> PickyWait<'a> {
+        if PICKY_DEPTH.with(|d| d.replace(d.get() + 1)) == 0 {
+            n.fetch_add(1, Ordering::SeqCst);
+        }
+        PickyWait(n)
+    }
+}
+
+impl Drop for PickyWait<'_> {
+    fn drop(&mut self) {
+        if PICKY_DEPTH.with(|d| d.replace(d.get() - 1)) == 1 {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn worker(p: Pool, me: usize) {
     WORKER.with(|x| x.set((p.id(), me)));
     let _ = p.0.slots[me].thread.set(std::thread::current());
     loop {
-        if let Some(j) = p.pop(Some(me)) {
+        if let Some(j) = p.pop(Some(me), LANES - 1) {
             p.run(j, me);
             continue;
         }
-        if !p.sleep_unless(me, false, || false) {
+        if !p.sleep_unless(me, IDLE, LANES - 1, || false) {
             return;
         }
     }
@@ -159,6 +191,7 @@ impl Pool {
             slots: (0..=width).map(|_| Slot::default()).collect(),
             pending: Default::default(),
             parked: AtomicUsize::new(0),
+            picky: AtomicUsize::new(0),
             rr: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
             sleep: Mutex::new(false),
@@ -264,7 +297,7 @@ impl Pool {
                 }
             }
             if woken == 0 {
-                self.unpark(1);
+                self.unpark(1, lane);
             }
         }
     }
@@ -276,12 +309,15 @@ impl Pool {
         s.n.fetch_add(k, Ordering::SeqCst);
         self.0.pending[lane].fetch_add(k, Ordering::SeqCst);
         if self.0.parked.load(Ordering::SeqCst) > 0 {
-            self.unpark(k);
+            self.unpark(k, lane);
         }
     }
-    /// Wake up to `k` parked threads: idle ones first, then those waiting for a group (they run tasks while they wait).
-    fn unpark(&self, mut k: usize) {
-        for state in [IDLE, HELPING] {
+    /// Wake up to `k` parked threads for tasks of `lane`: idle ones first, then those waiting for a group (they run tasks while they
+    /// wait); the picky waiters only for a lane they take, or when every thread is one.
+    fn unpark(&self, mut k: usize, lane: Lane) {
+        let all = lane <= PICKY_CAP || self.0.picky.load(Ordering::SeqCst) >= self.0.width;
+        let states: &[u8] = if all { &[IDLE, HELPING, PICKY] } else { &[IDLE, HELPING] };
+        for &state in states {
             for s in &self.0.slots {
                 if k == 0 {
                     return;
@@ -295,13 +331,13 @@ impl Pool {
             }
         }
     }
-    /// The first task of the lowest lane that has one: from the own queue, then the callers', then the other threads' (from the
-    /// next one on). Empty queues are passed by their count, without their lock.
-    fn pop(&self, me: Option<usize>) -> Option<Job> {
+    /// The first task of the lowest lane up to `cap` that has one: from the own queue, then the callers', then the other threads'
+    /// (from the next one on). Empty queues are passed by their count, without their lock.
+    fn pop(&self, me: Option<usize>, cap: Lane) -> Option<Job> {
         // slots 0..width are the threads', `width` the callers'
         let w = self.0.width;
         let start = me.unwrap_or(w);
-        for lane in 0..LANES {
+        for lane in 0..=cap.min(LANES - 1) {
             if self.0.pending[lane].load(Ordering::SeqCst) == 0 {
                 continue;
             }
@@ -317,7 +353,7 @@ impl Pool {
                     s.n.fetch_sub(1, Ordering::SeqCst);
                     // tasks left and threads parked: wake one more (the wake-ups of a batch spread this way)
                     if self.0.pending[lane].fetch_sub(1, Ordering::SeqCst) > 1 && self.0.parked.load(Ordering::SeqCst) > 0 {
-                        self.unpark(1);
+                        self.unpark(1, lane);
                     }
                     return Some(j);
                 }
@@ -325,18 +361,20 @@ impl Pool {
         }
         None
     }
-    fn queued(&self) -> bool {
-        self.0.pending.iter().any(|x| x.load(Ordering::SeqCst) > 0)
+    /// a task queued in a lane up to `cap`
+    fn queued(&self, cap: Lane) -> bool {
+        self.0.pending[..=cap.min(LANES - 1)].iter().any(|x| x.load(Ordering::SeqCst) > 0)
     }
-    /// Sleep until a task is queued or (`helper`: a thread waiting for `done`) `wake` is called, unless one is queued or `done`
+    /// Sleep until a task of a lane up to `cap` is queued or (`state` `HELPING` / `PICKY`: a thread waiting for `done`) `wake` is
+    /// called, unless one is queued or `done`
     /// holds already (checked after announcing the sleep, so no push or wake in between is missed). A short spin on the counts
     /// comes first: work cut into many short rounds (an EM step after another) finds its next tasks without a sleep and a wake-up
     /// through the lock (`SPIN_US`). False: the pool stops.
-    fn sleep_unless(&self, me: usize, helper: bool, done: impl Fn() -> bool) -> bool {
+    fn sleep_unless(&self, me: usize, state: u8, cap: Lane, done: impl Fn() -> bool) -> bool {
         let t0 = now();
         let mut yields = 0;
         for i in 0usize.. {
-            if self.queued() || done() {
+            if self.queued(cap) || done() {
                 return !self.0.stopped.load(Ordering::SeqCst);
             }
             if i % 64 != 63 || ns(t0, now()) < SPIN_US * 1000 {
@@ -352,10 +390,10 @@ impl Pool {
         // it is seen here (the fences order the announcement against the condition on both sides); an unpark that comes when the
         // thread does not park after all leaves a token, which only makes a later park return at once
         let s = &self.0.slots[me];
-        s.park.store(if helper { HELPING } else { IDLE }, Ordering::SeqCst);
+        s.park.store(state, Ordering::SeqCst);
         self.0.parked.fetch_add(1, Ordering::SeqCst);
         fence(Ordering::SeqCst);
-        if !self.queued() && !done() && !self.0.stopped.load(Ordering::SeqCst) {
+        if !self.queued(cap) && !done() && !self.0.stopped.load(Ordering::SeqCst) {
             let t = now();
             pause();
             std::thread::park();
@@ -460,7 +498,7 @@ impl Pool {
         fence(Ordering::SeqCst);
         if self.0.parked.load(Ordering::SeqCst) > 0 {
             for s in &self.0.slots {
-                if s.park.compare_exchange(HELPING, AWAKE, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                if s.park.compare_exchange(HELPING, AWAKE, Ordering::SeqCst, Ordering::Relaxed).is_ok() || s.park.compare_exchange(PICKY, AWAKE, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
                     if let Some(t) = s.thread.get() {
                         t.unpark();
                     }
@@ -487,16 +525,22 @@ impl Pool {
             return;
         }
         let slot = me.unwrap_or(self.0.width);
+        // a thread of a main-line stage takes no `LOW` task while it waits: one would hold it (and the work it waits for) as long as
+        // that task runs, side work before the main line. Unless every thread waits so (then nobody else would run them).
+        let _picky = (me.is_some() && current().floor < LOW).then(|| PickyWait::enter(&self.0.picky));
         loop {
             if done() {
                 return;
             }
-            if let Some(j) = self.pop(me) {
+            let cap = if _picky.is_some() && self.0.picky.load(Ordering::SeqCst) < self.0.width { PICKY_CAP } else { LANES - 1 };
+            if let Some(j) = self.pop(me, cap) {
+                HELP_DEPTH.with(|d| d.set(d.get() + 1));
                 self.run(j, slot);
+                HELP_DEPTH.with(|d| d.set(d.get() - 1));
                 continue;
             }
             assert!(me.is_some(), "he_par: waiting with no task to run on a pool without threads");
-            if !self.sleep_unless(slot, true, &done) {
+            if !self.sleep_unless(slot, if cap < LANES - 1 { PICKY } else { HELPING }, cap, &done) {
                 return;
             }
         }
