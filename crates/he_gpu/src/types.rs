@@ -98,6 +98,37 @@ impl<T: Pod> Drop for Resident<T> {
     }
 }
 
+/// A table the caller already holds (an index in mapped memory), uploaded once like `Resident` without a copy on the host;
+/// its device copy is freed when it is dropped.
+pub struct ResidentRef<'a, T: Pod> {
+    data: &'a [T],
+    id: u64,
+}
+impl<'a, T: Pod> ResidentRef<'a, T> {
+    pub fn new(data: &'a [T]) -> Self {
+        ResidentRef { data, id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    }
+}
+impl<T: Pod> std::ops::Deref for ResidentRef<'_, T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.data
+    }
+}
+impl<T: Pod> TabSrc<T> for ResidentRef<'_, T> {
+    fn slice(&self) -> &[T] {
+        self.data
+    }
+    fn resident(&self) -> u64 {
+        self.id
+    }
+}
+impl<T: Pod> Drop for ResidentRef<'_, T> {
+    fn drop(&mut self) {
+        crate::lane::release(self.id);
+    }
+}
+
 /// u32 / i32 accumulators as words the CPU target adds into atomically.
 pub trait AccWord: Pod {}
 impl AccWord for u32 {}

@@ -45,7 +45,7 @@ pub struct Launch<'a> {
 impl Launch<'_> {
     pub fn run<O: Send>(self, cpu: &(dyn Fn(usize) -> O + Sync), dec: &(dyn Fn(&[u32]) -> O + Sync)) -> Vec<O> {
         let k = self.kernel;
-        let costs: Vec<u64> = (0..self.n).map(self.cost).collect();
+        let costs: Vec<u64> = he_par::map_range(self.n, self.cost);
         let total: u64 = costs.iter().sum();
         let lane = if total >= self.min && !POOL_ONLY.load(Relaxed) { lane().filter(|l| l.usable(k)) } else { None };
         let pool = |idx: Option<&[u32]>| -> Vec<O> {
@@ -92,13 +92,17 @@ impl Launch<'_> {
             // SAFETY: as `res`
             let pres = unsafe { &*req.put_res.get() };
             let rec = k.rec as usize;
-            for (j, &i) in req.perm.iter().enumerate() {
-                out[i as usize] = Some(dec(&res[j * ow..(j + 1) * ow]));
+            let got: Vec<O> = he_par::map_range(req.perm.len(), |j| {
+                let i = req.perm[j] as usize;
                 for (p, &(slot, w)) in k.puts.iter().enumerate() {
                     let at = j * rec + slot as usize;
                     let (off, len) = (req.items[at] as usize, req.items[at + 1] as usize * w as usize);
-                    (self.put)(i as usize, p, &pres[off..off + len]);
+                    (self.put)(i, p, &pres[off..off + len]);
                 }
+                dec(&res[j * ow..(j + 1) * ow])
+            });
+            for (&i, r) in req.perm.iter().zip(got) {
+                out[i as usize] = Some(r);
             }
         } else {
             for (&i, r) in req.perm.iter().zip(pool(Some(&req.perm))) {
@@ -242,11 +246,9 @@ fn pack(k: &'static KernelDef, args: &[Arg], mut gi: Vec<u32>, costs: &[u64], or
                 ri += 1;
             }
             Arg::Col(src) => {
-                let (slot, w) = k.cols[ci];
-                for (j, &i) in gi.iter().enumerate() {
-                    let at = j * rec + slot as usize;
-                    src.put(i as usize, &mut items[at..at + w as usize]);
-                }
+                let (slot, w) = (k.cols[ci].0 as usize, k.cols[ci].1 as usize);
+                use he_par::Par;
+                he_par::chunks_mut(&mut items, rec).enumerate().for_each(|(j, r)| src.put(gi[j] as usize, &mut r[slot..slot + w]));
                 ci += 1;
             }
             Arg::Uni(w) => uni.extend(w),
@@ -259,12 +261,18 @@ fn pack(k: &'static KernelDef, args: &[Arg], mut gi: Vec<u32>, costs: &[u64], or
         }
     }
     // an item's puts back to back, items in packed order
+    let lens: Vec<u32> = if put_lens.is_empty() {
+        Vec::new()
+    } else {
+        let np = put_lens.len();
+        he_par::map_range(gi.len() * np, |x| put_lens[x % np](gi[x / np] as usize) as u32)
+    };
     let mut pbase = Vec::with_capacity(gi.len() + 1);
     let mut pw = 0u32;
-    for (j, &i) in gi.iter().enumerate() {
+    for j in 0..gi.len() {
         pbase.push(pw);
-        for (f, &(slot, w)) in put_lens.iter().zip(k.puts) {
-            let len = f(i as usize) as u32;
+        for (p, &(slot, w)) in k.puts.iter().enumerate() {
+            let len = lens[j * k.puts.len() + p];
             items[j * rec + slot as usize] = pw;
             items[j * rec + slot as usize + 1] = len;
             pw += len * w;
