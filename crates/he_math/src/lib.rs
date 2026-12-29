@@ -223,6 +223,49 @@ pub mod function {
             h
         }
 
+        /// The masses of Beta(a, b) on `n` equal bins of [0, 1]: from the bin of the mean outwards, each side stopped at the first
+        /// bin edge whose tail (I_x(a, b) to the left, 1 - I_x(a, b) to the right, both taken without cancellation) is below `tail`;
+        /// that tail goes to the bin next to the edge, the bins beyond get 0. A concentrated Beta (many reads) takes a few
+        /// evaluations instead of `n`.
+        pub fn beta_bin_masses(a: f64, b: f64, n: usize, tail: f64) -> Vec<f64> {
+            let mut m = vec![0.0; n];
+            if n == 0 || !(a > 0.0 && b > 0.0) {
+                return m;
+            }
+            let nf = n as f64;
+            // the CDF at the bin edges lo..=hi; outside them only the tails
+            let mut c = vec![0.0; n + 1];
+            c[n] = 1.0;
+            let k0 = ((a / (a + b) * nf).floor() as usize).min(n - 1);
+            let mut lo = k0;
+            while lo > 0 {
+                c[lo] = beta_reg(a, b, lo as f64 / nf);
+                if c[lo] < tail {
+                    break;
+                }
+                lo -= 1;
+            }
+            let mut hi = k0 + 1;
+            while hi < n {
+                let u = beta_reg(b, a, 1.0 - hi as f64 / nf);
+                c[hi] = 1.0 - u;
+                if u < tail {
+                    break;
+                }
+                hi += 1;
+            }
+            for i in lo..hi {
+                m[i] = (c[i + 1] - c[i]).max(0.0);
+            }
+            if lo > 0 {
+                m[lo - 1] = c[lo];
+            }
+            if hi < n {
+                m[hi] = 1.0 - c[hi];
+            }
+            m
+        }
+
         /// the regularized incomplete beta I_x(a, b)
         pub fn beta_reg(a: f64, b: f64, x: f64) -> f64 {
             if a.is_nan() || b.is_nan() || x.is_nan() || a <= 0.0 || b <= 0.0 {

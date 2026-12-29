@@ -144,6 +144,12 @@ impl SeqFile {
         SeqFile::open(&p)
     }
 
+    /// The sequence file beside `fa` (`X.hseq`) when it is there and was made from this state of `fa`; none is built.
+    pub fn found(fa: &Path) -> Option<SeqFile> {
+        let f = SeqFile::open(&path_of(fa)).ok()?;
+        (ident_src(&f.head.ident) == source_fp(fa)).then_some(f)
+    }
+
     fn b(&self) -> &s::Block<'_> {
         &self.b
     }
