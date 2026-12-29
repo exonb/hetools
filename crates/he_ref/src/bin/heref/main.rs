@@ -11,6 +11,9 @@
 //!   heref blast DIR (--seq ACGT... | --fa QUERY.fa) [--max N]
 //!       a sequence (the first record of --fa) searched on the genome of a folder (seq.hseq, seed.hseed built when missing):
 //!       one CSV row per hit
+//!   heref pcr DIR --seq PRIMER [--seq2 PRIMER] [--mm N] [--size MIN-MAX]
+//!       primer sites (<= N mismatches, default 2) on the genome of a folder and the products within the size range
+//!       (default 50-800): one CSV row per product
 //!   heref info FILE
 //!       rows, sources and fingerprints of a .hseq / .hanno file
 //!   heref fetch REFS.yml [--only spec,spec]
@@ -32,7 +35,7 @@ pub(crate) fn die(e: impl std::fmt::Display) -> ! {
 fn main() {
     let mut it = std::env::args().skip(1);
     let cmd = it.next().unwrap_or_default();
-    let a = he_cli::parse(it, &[], &["o", "gtf", "add", "report", "fa", "only", "seq", "max"]).unwrap_or_else(|e| die(format!("{e}\n\n{}", he_cli::help(include_str!("main.rs")))));
+    let a = he_cli::parse(it, &[], &["o", "gtf", "add", "report", "fa", "only", "seq", "seq2", "mm", "size", "max"]).unwrap_or_else(|e| die(format!("{e}\n\n{}", he_cli::help(include_str!("main.rs")))));
     let t = Instant::now();
     match cmd.as_str() {
         "seq" => {
@@ -78,6 +81,19 @@ fn main() {
             };
             blast(&dir, &q, a.get("max").and_then(|x| x.parse().ok()).unwrap_or(20));
         }
+        "pcr" => {
+            let dir = PathBuf::from(a.pos.first().unwrap_or_else(|| die("pcr needs a genome folder")));
+            let mut ps: Vec<&[u8]> = vec![a.get("seq").unwrap_or_else(|| die("pcr needs --seq")).as_bytes()];
+            ps.extend(a.get("seq2").map(str::as_bytes));
+            let mut o = he_ref::pcr::Opts::default();
+            if let Some(m) = a.get("mm") {
+                o.max_mm = m.parse().unwrap_or_else(|_| die("--mm N"));
+            }
+            if let Some((x, y)) = a.get("size").and_then(|s| s.split_once('-')) {
+                (o.min_size, o.max_size) = (x.parse().unwrap_or_else(|_| die("--size MIN-MAX")), y.parse().unwrap_or_else(|_| die("--size MIN-MAX")));
+            }
+            pcr(&dir, &ps, &o);
+        }
         "fetch" => {
             let f = PathBuf::from(a.pos.first().unwrap_or_else(|| die("fetch needs a list (refs.yml)")));
             fetch::run(&f, a.list("only"));
@@ -117,6 +133,18 @@ fn blast(dir: &Path, q: &[u8], max: usize) {
             h.gap_open,
             h.gaps
         );
+    }
+}
+
+fn pcr(dir: &Path, ps: &[&[u8]], o: &he_ref::pcr::Opts) {
+    let seq = SeqFile::open(&dir.join(he_ref::SEQ)).unwrap_or_else(|e| die(e));
+    let t = Instant::now();
+    let f = he_ref::pcr::search(&seq, ps, o);
+    eprintln!("{} sites, {} products{}, {:.3} s", f.sites.len(), f.products.len(), if f.truncated { " (truncated)" } else { "" }, t.elapsed().as_secs_f64());
+    println!("chrom,start,end,size,fwd,fwd_mm,fwd_mm3,rev,rev_mm,rev_mm3");
+    for p in &f.products {
+        let (a, b) = (&f.sites[p.fwd], &f.sites[p.rev]);
+        println!("{},{},{},{},{},{},{},{},{},{}", seq.name(p.chrom), p.start + 1, p.end, p.end - p.start, a.primer + 1, a.mm, a.mm3, b.primer + 1, b.mm, b.mm3);
     }
 }
 

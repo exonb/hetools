@@ -93,14 +93,10 @@ const LO: u128 = 0x5555_5555_5555_5555_5555_5555_5555_5555;
 
 /// sites in genome bases a..b (one record from `rec0`, the record's start on the genome) of the patterns
 fn scan(genome: &[u8], rec0: u64, a: u64, b: u64, ps: &[Pat], max_mm: u32, chrom: usize, out: &mut Vec<Site>) {
-    let lmax = ps.iter().map(|p| p.m).max().unwrap();
     let mut w = 0u128;
     for i in a..b {
         let base = ((genome[(i >> 2) as usize] >> ((i & 3) * 2)) & 3) as u128;
         w = (w << 2) | base;
-        if i + 1 < a + lmax as u64 && i + 1 - a < ps.iter().map(|p| p.m).min().unwrap() as u64 {
-            continue;
-        }
         for p in ps {
             if i + 1 < a + p.m as u64 {
                 continue;

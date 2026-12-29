@@ -17,6 +17,7 @@ pub mod schema {
 }
 
 pub mod anno;
+pub mod pcr;
 pub mod search;
 pub mod seed;
 pub mod seq;
