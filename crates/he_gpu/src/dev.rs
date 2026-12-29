@@ -2,14 +2,21 @@
 //! command buffers, each submitted on its own (upload, dispatch, download) and polled. Used from the lane's own thread only.
 
 use crate::vk::{self, check, Handle, Ptr};
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 
 /// command buffers (and descriptor sets per kernel) in flight at once
 pub const SLOTS: usize = 3;
+/// free device memory a device is opened with
+const OPEN_FREE: u64 = 512 << 20;
+/// a buffer this large asks for the free memory first (a driver may page out other processes' memory instead of failing)
+const ASK_FREE: u64 = 16 << 20;
 
 pub struct Gpu {
     pub name: String,
+    /// device and driver, as far as a compiled kernel depends on them
+    pub id: String,
     pub integrated: bool,
     /// one storage buffer binding may span this many bytes
     pub max_range: u64,
@@ -22,6 +29,12 @@ pub struct Gpu {
     dev: Ptr,
     queue: Ptr,
     mem: vk::MemProps,
+    pd: Ptr,
+    mem2: unsafe extern "system" fn(Ptr, *mut vk::MemProps2),
+    /// VK_EXT_memory_budget
+    budget: bool,
+    /// bytes this process allocated in every heap
+    used: Cell<[u64; 16]>,
     cbs: Vec<Ptr>,
     fences: Vec<Handle>,
 }
@@ -29,6 +42,8 @@ pub struct Gpu {
 pub struct Buf {
     pub buf: Handle,
     mem: Handle,
+    /// counted in `Gpu::used`
+    heap: usize,
     pub size: u64,
     /// mapped (host-visible buffers), else null
     pub ptr: *mut u8,
@@ -68,6 +83,32 @@ fn pick(inst: &vk::Inst, devs: &[Ptr], want: &str) -> Option<(Ptr, vk::DevicePro
     all.into_iter().next()
 }
 
+/// ends the message of a device not opened for want of memory (it is worth telling, unlike no device at all)
+pub const SHORT: &str = " (in use by other processes?)";
+
+/// Free bytes of every memory heap: what the driver says this process may still take, or without VK_EXT_memory_budget half
+/// the heap less what the process has there.
+fn free_memory(mem2: unsafe extern "system" fn(Ptr, *mut vk::MemProps2), pd: Ptr, budget: bool, used: &[u64; 16]) -> [u64; 16] {
+    // SAFETY: plain structures of integers; the budget is chained only where the device has the extension
+    let (mem, b) = unsafe {
+        let mut b: vk::MemBudget = std::mem::zeroed();
+        b.s_type = vk::ST_MEMORY_BUDGET_PROPERTIES;
+        let mut m: vk::MemProps2 = std::mem::zeroed();
+        m.s_type = vk::ST_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+        if budget {
+            m.next = &mut b as *mut vk::MemBudget as *mut c_void;
+        }
+        mem2(pd, &mut m);
+        (m.mem, b)
+    };
+    let n = (mem.n_heaps as usize).min(16);
+    std::array::from_fn(|i| match (i < n, budget) {
+        (false, _) => 0,
+        (_, true) => b.budget[i].saturating_sub(b.usage[i]),
+        _ => (mem.heaps[i].size / 2).saturating_sub(used[i]),
+    })
+}
+
 impl Gpu {
     pub fn open(want: &str) -> Result<Gpu, String> {
         let get = vk::loader().ok_or("no Vulkan loader")?;
@@ -101,6 +142,22 @@ impl Gpu {
             let fam = fams.iter().position(|f| f.flags & vk::QUEUE_COMPUTE != 0).ok_or("no compute queue")? as u32;
             let mut mem: vk::MemProps = std::mem::zeroed();
             (it.vkGetPhysicalDeviceMemoryProperties)(pd, &mut mem);
+            mem.n_types = mem.n_types.min(32);
+            mem.n_heaps = mem.n_heaps.min(16);
+            let mut ne = 0u32;
+            let mut exts = Vec::new();
+            if (it.vkEnumerateDeviceExtensionProperties)(pd, null(), &mut ne, null_mut()) == vk::SUCCESS {
+                exts = vec![vk::ExtProps { name: [0; 256], version: 0 }; ne as usize];
+                (it.vkEnumerateDeviceExtensionProperties)(pd, null(), &mut ne, exts.as_mut_ptr());
+            }
+            let budget = exts.iter().any(|e| e.name.starts_with(b"VK_EXT_memory_budget\0"));
+            let integrated = props.device_type() == vk::DEVICE_TYPE_INTEGRATED;
+            // an integrated GPU may call only a small carve-out its own, and works in the system's memory as well
+            let free = free_memory(it.vkGetPhysicalDeviceMemoryProperties2, pd, budget, &[0; 16]);
+            let free = (0..mem.n_heaps as usize).filter(|&i| integrated || mem.heaps[i].flags & vk::HEAP_DEVICE_LOCAL != 0).map(|i| free[i]).max().unwrap_or(0);
+            if free < OPEN_FREE {
+                return Err(format!("{}: {} MB of its memory free, {} needed{}", props.name(), free >> 20, OPEN_FREE >> 20, SHORT));
+            }
             let mut have = [0u32; 55];
             (it.vkGetPhysicalDeviceFeatures)(pd, &mut have);
             let mut feat = [0u32; 55];
@@ -136,11 +193,11 @@ impl Gpu {
             for f in &mut fences {
                 check((d.vkCreateFence)(dev, &fci, null(), f), "vkCreateFence")?;
             }
-            let integrated = props.device_type() == vk::DEVICE_TYPE_INTEGRATED;
             let shared = vk::MEM_DEVICE_LOCAL | vk::MEM_HOST_VISIBLE | vk::MEM_HOST_COHERENT;
             let direct = integrated && mem.types[..mem.n_types as usize].iter().any(|t| t.flags & shared == shared);
             Ok(Gpu {
                 name: props.name(),
+                id: props.id(),
                 integrated,
                 max_range: props.max_storage_range() as u64,
                 direct,
@@ -150,15 +207,56 @@ impl Gpu {
                 dev,
                 queue,
                 mem,
+                pd,
+                mem2: it.vkGetPhysicalDeviceMemoryProperties2,
+                budget,
+                used: Cell::new([0; 16]),
                 cbs,
                 fences,
             })
         }
     }
 
-    fn mem_type(&self, bits: u32, prefs: &[u32]) -> Option<u32> {
+    /// The memory types a buffer may take, best first. A discrete GPU stays with the best one (its kernels would crawl through
+    /// system memory); an integrated one goes on to the next heap when the first is full.
+    fn mem_types(&self, bits: u32, prefs: &[u32]) -> Vec<u32> {
         let ts = &self.mem.types[..self.mem.n_types as usize];
-        prefs.iter().find_map(|&want| (0..ts.len()).find(|&i| bits & (1 << i) != 0 && ts[i].flags & want == want)).map(|i| i as u32)
+        let mut v: Vec<u32> = Vec::new();
+        for &want in prefs {
+            // flags above HOST_CACHED: lazily allocated, protected, vendors' own; none is for a plain buffer
+            let ok = |i: &u32| bits & (1 << i) != 0 && ts[*i as usize].flags & want == want && ts[*i as usize].flags < 0x10;
+            v.extend((0..ts.len() as u32).filter(ok));
+        }
+        let mut seen = 0u32;
+        v.retain(|i| {
+            let new = seen & (1 << i) == 0;
+            seen |= 1 << i;
+            new
+        });
+        v.truncate(if self.integrated { 32 } else { 1 });
+        v
+    }
+
+    /// `size` bytes of the first memory type with room: (memory, heap).
+    fn alloc(&self, types: &[u32], size: u64) -> Result<(Handle, usize), String> {
+        let mut err = String::from("no memory type");
+        let free = (size >= ASK_FREE).then(|| free_memory(self.mem2, self.pd, self.budget, &self.used.get()));
+        for &ti in types {
+            let heap = self.mem.types[ti as usize].heap as usize;
+            let counted = self.integrated || self.mem.heaps[heap].flags & vk::HEAP_DEVICE_LOCAL != 0;
+            if let Some(f) = free.filter(|f| counted && f[heap] < size) {
+                err = format!("{} MB of device memory free, {} needed", f[heap] >> 20, size >> 20);
+                continue;
+            }
+            let mai = vk::MemAllocInfo { s_type: vk::ST_MEMORY_ALLOCATE_INFO, next: null(), size, type_index: ti };
+            let mut mem: Handle = 0;
+            // SAFETY: a Vulkan call on this device; the structure outlives it
+            match unsafe { (self.d.vkAllocateMemory)(self.dev, &mai, null(), &mut mem) } {
+                vk::SUCCESS => return Ok((mem, heap)),
+                r => err = format!("vkAllocateMemory {size} bytes: VkResult {r}"),
+            }
+        }
+        Err(err)
     }
 
     /// A storage buffer of `size` bytes: host-visible and mapped (`host`), else device-local.
@@ -190,27 +288,29 @@ impl Gpu {
             } else {
                 &[vk::MEM_DEVICE_LOCAL, 0]
             };
-            let Some(ti) = self.mem_type(req.type_bits, prefs) else {
-                (self.d.vkDestroyBuffer)(self.dev, buf, null());
-                return Err("no memory type".into());
+            let (mem, heap) = match self.alloc(&self.mem_types(req.type_bits, prefs), req.size) {
+                Ok(x) => x,
+                Err(e) => {
+                    (self.d.vkDestroyBuffer)(self.dev, buf, null());
+                    return Err(e);
+                }
             };
-            let mai = vk::MemAllocInfo { s_type: vk::ST_MEMORY_ALLOCATE_INFO, next: null(), size: req.size, type_index: ti };
-            let mut mem: Handle = 0;
-            let r = (self.d.vkAllocateMemory)(self.dev, &mai, null(), &mut mem);
-            if r != vk::SUCCESS {
-                (self.d.vkDestroyBuffer)(self.dev, buf, null());
-                return Err(format!("vkAllocateMemory {size} bytes: VkResult {r}"));
-            }
             check((self.d.vkBindBufferMemory)(self.dev, buf, mem, 0), "vkBindBufferMemory")?;
             let mut ptr: *mut c_void = null_mut();
             if host {
                 check((self.d.vkMapMemory)(self.dev, mem, 0, vk::WHOLE, 0, &mut ptr), "vkMapMemory")?;
             }
-            Ok(Buf { buf, mem, size, ptr: ptr as *mut u8 })
+            let mut used = self.used.get();
+            used[heap] += size;
+            self.used.set(used);
+            Ok(Buf { buf, mem, heap, size, ptr: ptr as *mut u8 })
         }
     }
 
     pub fn free(&self, b: Buf) {
+        let mut used = self.used.get();
+        used[b.heap] = used[b.heap].saturating_sub(b.size);
+        self.used.set(used);
         // SAFETY: no submitted work uses `b` (submits are waited for); freeing the memory unmaps it
         unsafe {
             (self.d.vkDestroyBuffer)(self.dev, b.buf, null());
@@ -285,10 +385,14 @@ impl Gpu {
         // command buffer are free
         unsafe {
             if let Some(k) = k {
-                assert_eq!(binds.len() as u32, k.n_bind);
+                if binds.len() as u32 != k.n_bind {
+                    return Err(format!("{} buffers for a kernel of {}", binds.len(), k.n_bind));
+                }
                 let infos: Vec<vk::DescBufferInfo> = binds.iter().map(|b| vk::DescBufferInfo { buffer: b.buf, offset: 0, range: vk::WHOLE }).collect();
-                let writes: Vec<vk::WriteDescSet> = (0..k.n_bind)
-                    .map(|i| vk::WriteDescSet {
+                let writes: Vec<vk::WriteDescSet> = infos
+                    .iter()
+                    .zip(0..)
+                    .map(|(info, i)| vk::WriteDescSet {
                         s_type: vk::ST_WRITE_DESCRIPTOR_SET,
                         next: null(),
                         set: k.sets[slot],
@@ -297,7 +401,7 @@ impl Gpu {
                         count: 1,
                         desc_type: vk::DESC_STORAGE_BUFFER,
                         images: null(),
-                        buffers: &infos[i as usize],
+                        buffers: info,
                         views: null(),
                     })
                     .collect();

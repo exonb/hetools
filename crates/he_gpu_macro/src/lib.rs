@@ -9,6 +9,9 @@
 //! (items sorted by it, largest first, before packing), `max = ..` (an item costing more stays on the CPU), `min = ..` (a call
 //! costing less in total stays on the CPU), `cpu = path` (a faster CPU version of one item: the kernel's arguments without
 //! scratch, puts as `&mut [T]`, returning the `Out`s as a tuple; it must compute the same).
+//! `tol = ..` (one constant, or `[..]` with one per `Out` / `Put` in parameter order): how far a result of the device may be from
+//! the CPU's, relative to max(1, |value|), when he_gpu compares some of them (default: exact 0, fast 1e-9 for f64, 1e-5 for f32).
+//! `math = fast`: on the device f64 is a pair of f32 and `/`, `sqrt` are its own instructions (pair.rs); the CPU keeps f64.
 
 mod ast;
 mod check;
@@ -68,8 +71,8 @@ fn attrs(attr: TokenStream) -> Res<Vec<(String, String)>> {
                     Some(TokenTree::Punct(p)) if p.as_char() == '=' => {}
                     _ => return err(i.span(), "expected `name = expression`"),
                 }
-                if !matches!(k.as_str(), "cost" | "order" | "max" | "min" | "cpu" | "math") {
-                    return err(i.span(), "attributes: cost, order, max, min, cpu, math");
+                if !matches!(k.as_str(), "cost" | "order" | "max" | "min" | "cpu" | "math" | "tol") {
+                    return err(i.span(), "attributes: cost, order, max, min, cpu, math, tol");
                 }
                 key = Some(k);
             }
@@ -175,20 +178,29 @@ fn build(attr: TokenStream, item: TokenStream) -> Res<String> {
     }
     // `cpu = path`: a faster CPU implementation of one item (same arguments without scratch, same result tuple)
     let cpu_over = get("cpu");
+    // the kernel's own translation as device words, for the device's trial and audit (also where `cpu` is another version)
+    let raw_args: Vec<String> = call_args.iter().zip((0..ps.len()).filter(|&i| !matches!(ps[i].kind, PK::Out))).map(|(a, i)| if matches!(ps[i].kind, PK::Put { .. }) { format!("&mut __rp{i}") } else { a.clone() }).collect();
+    let mut raw_body = format!("__item({})", raw_args.join(", "));
     let mut cpu_body = format!("__item({})", call_args.join(", "));
     if let Some(f) = &cpu_over {
         let a: Vec<&String> = call_args.iter().filter(|a| !a.starts_with("&mut __s")).collect();
         cpu_body = format!("{f}({})", a.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "));
     }
-    for &i in scrs.iter().rev().filter(|_| cpu_over.is_none()) {
+    let with_scratch = |body: String, i: usize| {
         let PK::Scr { by, add } = &ps[i].kind else { unreachable!() };
         let t = ps[i].ty.rust();
         let z = cpu::zero(&ps[i].ty);
-        cpu_body = format!(
+        format!(
             "{{ ::std::thread_local! {{ static __S{i}: ::core::cell::RefCell<::std::vec::Vec<{t}>> = const {{ ::core::cell::RefCell::new(::std::vec::Vec::new()) }}; }}
                __S{i}.with(|__c| {{ let mut __s{i} = __c.borrow_mut(); let __l{i} = {by}.len() + {add};
-                 if __s{i}.len() < __l{i} {{ __s{i}.resize(__l{i}, {z}); }} {cpu_body} }}) }}"
-        );
+                 if __s{i}.len() < __l{i} {{ __s{i}.resize(__l{i}, {z}); }} {body} }}) }}"
+        )
+    };
+    for &i in scrs.iter().rev() {
+        raw_body = with_scratch(raw_body, i);
+        if cpu_over.is_none() {
+            cpu_body = with_scratch(cpu_body, i);
+        }
     }
     // device results: the outputs a caller sees (not the hidden give-back word), at their words of the item's record
     let back = ps.iter().position(|p| p.name == parse::BACK);
@@ -285,6 +297,52 @@ fn build(attr: TokenStream, item: TokenStream) -> Res<String> {
     let order_fn = order.map_or(String::new(), |o| format!("let __order = |__i: usize| -> u64 {{ {view} ({o}) as u64 }};"));
     let kdef = format!("__HE_GPU_{}", k.name.to_uppercase());
     let back_word = back.map_or("u32::MAX".to_string(), |i| lay.slot[i].to_string());
+    // the audit's view of the results: per output / put its words and tolerance
+    let tol = get("tol");
+    let list = tol.as_ref().is_some_and(|t| t.trim_start().starts_with('['));
+    let mut n_val = 0;
+    let mut val = |p: &Param| {
+        let mut e = &p.ty;
+        while let Ty::Arr(t, _) = e {
+            e = t;
+        }
+        let (word, d) = match e {
+            Ty::F32 => ("F32", if k.fast { "1e-5" } else { "0.0" }),
+            Ty::F64 => ("F64", if k.fast { "1e-9" } else { "0.0" }),
+            _ => ("Bits", "0.0"),
+        };
+        let tol = match &tol {
+            _ if p.name == parse::BACK => "0.0".to_string(),
+            Some(t) if list => format!("{t}[{n_val}]"),
+            Some(t) if word != "Bits" => t.clone(),
+            _ => d.to_string(),
+        };
+        n_val += (p.name != parse::BACK) as usize;
+        format!("::he_gpu::Val {{ words: {}, word: ::he_gpu::Word::{word}, tol: {tol} }}", p.ty.words())
+    };
+    let (mut out_vals, mut put_vals) = (Vec::new(), Vec::new());
+    for (i, p) in ps.iter().enumerate() {
+        match p.kind {
+            PK::Out => out_vals.push(format!("({}, {})", lay.slot[i], val(p))),
+            PK::Put { .. } => put_vals.push(val(p)),
+            _ => {}
+        }
+    }
+    let tol_check = if list { format!("const _: [f64; {}] = {};\n", rets.len(), tol.clone().unwrap_or_default()) } else { String::new() };
+    let mut raw = String::new();
+    for (j, p) in ps.iter().filter(|p| matches!(p.kind, PK::Acc)).enumerate() {
+        raw += &format!("let {}: &[::core::sync::atomic::AtomicU32] = &__ac[{j}];\n", p.name);
+    }
+    for &i in &puts {
+        raw += &format!("let mut __rp{i}: ::std::vec::Vec<{}> = ::std::vec![{}; __pl{i}(__i)];\n", ps[i].ty.rust(), cpu::zero(&ps[i].ty));
+    }
+    raw += &format!("let __ro = {raw_body};\n");
+    for (j, i) in (0..ps.len()).filter(|&i| matches!(ps[i].kind, PK::Out)).enumerate() {
+        raw += &format!("::he_gpu::Bits::put(&__ro.{j}, &mut __ow[{}..{}]);\n", lay.slot[i], lay.slot[i] + ps[i].ty.words());
+    }
+    for &i in &puts {
+        raw += &format!("for __e in &__rp{i} {{ __pw.extend(::he_gpu::Bits::words(__e)); }}\n");
+    }
     // shared by both host functions: the kernel, its arguments, cost / order / put lengths
     let common = format!(
         "{prologue}
@@ -295,8 +353,11 @@ fn build(attr: TokenStream, item: TokenStream) -> Res<String> {
     let __cost = |__i: usize| -> u64 {{ {view} ({cost}) as u64 }};
     #[allow(unused_variables, clippy::all)]
     {order_fn}
+    {item_fn}
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    let __raw = |__i: usize, __ac: &[::std::vec::Vec<::core::sync::atomic::AtomicU32>], __ow: &mut [u32], __pw: &mut ::std::vec::Vec<u32>| {{ {view} {raw} }};
     let __launch = ::he_gpu::Launch {{
-        kernel: &{kdef}, n: __n, args: &[{launch_args}], cost: &__cost, order: {order_arg}, max: ({max}) as u64, min: ({min}) as u64,
+        kernel: &{kdef}, n: __n, args: &[{launch_args}], cost: &__cost, order: {order_arg}, max: ({max}) as u64, min: ({min}) as u64, raw: &__raw,
     }};",
         first = first.name,
         launch_args = launch_args.join(", "),
@@ -304,9 +365,10 @@ fn build(attr: TokenStream, item: TokenStream) -> Res<String> {
     let mut out = format!(
         r#"
 #[allow(non_upper_case_globals)]
-static {kdef}: ::he_gpu::KernelDef = ::he_gpu::KernelDef {{
+{tol_check}static {kdef}: ::he_gpu::KernelDef = ::he_gpu::KernelDef {{
     name: "{name}", spirv: &[{spirv}], rec: {rec}, uni_words: {uni}, out_words: {outw}, n_tab: {ntab}, n_acc: {nacc},
     rags: &[{rag_defs}], cols: &[{col_defs}], scrs: &[{scr_defs}], puts: &[{put_defs}], int64: {i64_}, float64: {f64_}, back: {back_word},
+    outs: &[{out_vals}], put_vals: &[{put_vals}],
 }};
 "#,
         name = k.name,
@@ -319,13 +381,14 @@ static {kdef}: ::he_gpu::KernelDef = ::he_gpu::KernelDef {{
         col_defs = col_defs.join(", "),
         scr_defs = scr_defs.join(", "),
         put_defs = put_defs.join(", "),
+        out_vals = out_vals.join(", "),
+        put_vals = put_vals.join(", "),
     );
     // the plain host function: not for a kernel that gives back without a CPU version (its own CPU target would give back too)
     if back.is_none() || cpu_over.is_some() {
         out += &format!(
             r#"
 {vis} fn {name}<{gen}>({args}) -> {ret} {{
-    {item_fn}
     {common}
     {put_out}
     #[allow(unused_variables, clippy::all)]

@@ -54,7 +54,7 @@ fn flt(v: f32, sp: Span) -> Expr {
 fn unpack(b: Expr, t: &Ty) -> Expr {
     let sp = b.sp;
     match t {
-        Ty::F64 => call("__p_from_bits", vec![b], two(Ty::F32), sp),
+        Ty::F64 => call("__p_unpack", vec![b], two(Ty::F32), sp),
         Ty::Arr(e, n) if has(e) => Expr { k: EK::List((0..*n).map(|j| unpack(idx(b.clone(), j, raw(e)), e)).collect()), ty: low(t), sp },
         _ => b,
     }
@@ -64,7 +64,7 @@ fn unpack(b: Expr, t: &Ty) -> Expr {
 fn pack(v: Expr, t: &Ty) -> Expr {
     let sp = v.sp;
     match t {
-        Ty::F64 => call("__p_to_bits", vec![v], two(Ty::U32), sp),
+        Ty::F64 => call("__p_pack", vec![v], two(Ty::U32), sp),
         Ty::Arr(e, n) if has(e) => {
             let k = match v.k {
                 EK::List(vs) => EK::List(vs.into_iter().map(|x| pack(x, e)).collect()),
@@ -245,7 +245,7 @@ impl Cx<'_> {
     }
 
     fn stmt(&mut self, s: Stmt, out: &mut Vec<Stmt>) -> Res<()> {
-        out.push(match s {
+        let st = match s {
             Stmt::Let { name, id, ty, init, sp } => Stmt::Let { name, id, ty: ty.as_ref().map(low), init: self.e(init)?, sp },
             Stmt::Assign { place, mut op, val } => {
                 let pt = place.ty.clone();
@@ -283,7 +283,8 @@ impl Cx<'_> {
             Stmt::Return(Some(x), sp) => Stmt::Return(Some(self.e(x)?), sp),
             Stmt::Expr(x) => Stmt::Expr(self.e(x)?),
             s => s,
-        });
+        };
+        out.push(st);
         Ok(())
     }
 }

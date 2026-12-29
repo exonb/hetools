@@ -4,6 +4,8 @@
 //! Notation: y = counts of the m samples, mu = their means, alpha = dispersion (variance mu + alpha mu²), X = m×p design matrix
 //! (column-major), coefficients on the natural-log scale inside this module.
 
+use he_gpu::Resident;
+
 use crate::util::{lgamma, logdet_mut, par_map, xtwx_into};
 
 /// Points of the dispersion grid.
@@ -62,7 +64,9 @@ pub struct CountGrid {
     pub grid: Grid,
     pub n: usize,
     pub m: usize,
-    pub rows: Vec<[f64; GRID]>,
+    /// both kept on the GPU as well, when there is one, for every design's searches
+    pub rows: Resident<f64>,
+    pub counts: Resident<f64>,
 }
 
 impl CountGrid {
@@ -73,7 +77,13 @@ impl CountGrid {
             let y: Vec<f64> = (0..m).map(|j| counts[i + n * j]).collect();
             grid.counts_part(&y)
         });
-        CountGrid { grid, n, m, rows }
+        CountGrid { grid, n, m, rows: Resident::new(rows.into_flattened()), counts: Resident::new(counts.to_vec()) }
+    }
+}
+
+impl CountGrid {
+    pub fn row(&self, i: usize) -> &[f64; GRID] {
+        self.rows[i * GRID..].first_chunk().expect("a row of the table")
     }
 }
 

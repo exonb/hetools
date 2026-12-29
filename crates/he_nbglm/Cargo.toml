@@ -12,5 +12,6 @@ workspace = true
 [dependencies]
 anyhow = { workspace = true }
 he_par = { workspace = true }
+he_gpu = { workspace = true }
 he_math = { workspace = true }
 libm = "0.2"

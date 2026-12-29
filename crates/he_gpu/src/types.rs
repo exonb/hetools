@@ -22,6 +22,23 @@ pub struct KernelDef {
     pub float64: bool,
     /// the output word an item that gave back (`give_back()`) sets, u32::MAX: the kernel never gives back
     pub back: u32,
+    /// what the audit compares: per output (first word of the item's out record, value), per put its element
+    pub outs: &'static [(u32, Val)],
+    pub put_vals: &'static [Val],
+}
+
+/// How a result's words are compared with the CPU's: `words` of them, scalars of `word`, to `tol * max(1, |CPU|)` (0: the bits).
+pub struct Val {
+    pub words: u32,
+    pub word: Word,
+    pub tol: f64,
+}
+#[derive(Clone, Copy)]
+pub enum Word {
+    /// integers, bool
+    Bits,
+    F32,
+    F64,
 }
 
 pub enum Arg<'a> {

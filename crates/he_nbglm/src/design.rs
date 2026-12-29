@@ -14,7 +14,7 @@ use he_math::distribution::{ChiSquared, ContinuousCDF, FisherSnedecor};
 
 use crate::cooks;
 use crate::disp;
-use crate::nb::{self, CountGrid};
+use crate::nb::CountGrid;
 use crate::norm;
 use crate::util::{self, bh, cholesky, p_two_sided};
 use crate::{MIN_DISP, MIN_MU, MIN_PRIOR_VAR, OUTLIER_SD};
@@ -333,29 +333,26 @@ pub fn fit_design_on(d: &DesignData, table: Option<&CountGrid>, threads: usize, 
             &own
         }
     };
-    let grid = &table.grid;
     // the means of the gene-wise dispersions: a design of groups (as many distinct rows as coefficients) -> the least-squares group
     // means; otherwise (numeric variables, blocks with a second factor) the GLM means, at a rough dispersion first, then once more at
     // the gene-wise estimate (multiplicative effects are not followed by a linear fit: its residuals would inflate the dispersions)
     let (cell, ncell) = cells(&d.x, m, p);
     let groups_only = ncell == p;
     let glm_mu = |i: usize, a: f64| -> Vec<f64> { irls(&row(&d.counts, i), &row(&nf, i), &d.x, m, p, a).2.iter().map(|u| u.max(MIN_MU)).collect() };
-    let mus0: Vec<Vec<f64>> = util::par_map(threads, n, |i| if groups_only || !nz[i] { linear_mu(&row(&d.counts, i), &row(&nf, i), &d.x, m, p) } else { glm_mu(i, 0.1) });
-    let estimate = |mus: &[Vec<f64>]| -> (Vec<f64>, Vec<disp::Shape>) {
-        util::par_map(threads, n, |i| if nz[i] { disp::estimate(grid, &table.rows[i], &row(&d.counts, i), &mus[i], &d.x, p) } else { (f64::NAN, [0.0; nb::GRID]) }).into_iter().unzip()
-    };
-    let (est0, shape0) = estimate(&mus0);
+    let mus0: Vec<f64> = util::par_map(threads, n, |i| if groups_only || !nz[i] { linear_mu(&row(&d.counts, i), &row(&nf, i), &d.x, m, p) } else { glm_mu(i, 0.1) }).concat();
+    let search = disp::Search { table, nz: &nz, mu: &[], x: &d.x, p };
+    let (est0, shape0) = disp::Search { mu: &mus0, ..search }.estimate(threads);
     let (mus, gene_est, shape) = if groups_only {
         (mus0, est0, shape0)
     } else {
         drop(shape0);
-        let mus: Vec<Vec<f64>> = util::par_map(threads, n, |i| if nz[i] { glm_mu(i, est0[i]) } else { mus0[i].clone() });
-        let (est, shape) = estimate(&mus);
+        let mus = util::par_map(threads, n, |i| if nz[i] { glm_mu(i, est0[i]) } else { mus0[i * m..(i + 1) * m].to_vec() }).concat();
+        let (est, shape) = disp::Search { mu: &mus, ..search }.estimate(threads);
         (mus, est, shape)
     };
     let over_poisson = |i: usize| -> bool {
         let (y, f) = (row(&d.counts, i), row(&nf, i));
-        (0..m).map(|j| (y[j] / f[j] - mus[i][j] / f[j]).powi(2) - mus[i][j] / (f[j] * f[j])).sum::<f64>() > 0.0
+        (0..m).map(|j| (y[j] / f[j] - mus[i * m + j] / f[j]).powi(2) - mus[i * m + j] / (f[j] * f[j])).sum::<f64>() > 0.0
     };
     let usable: Vec<bool> = (0..n).map(|i| nz[i] && gene_est[i] >= 100.0 * MIN_DISP && over_poisson(i)).collect();
     let (trend, note) = disp::fit_trend(&base_mean, &gene_est, &usable);
@@ -398,14 +395,8 @@ pub fn fit_design_on(d: &DesignData, table: Option<&CountGrid>, threads: usize, 
             None => (disp_fit[i].ln(), prior_var, resid_var.sqrt()),
         }
     };
-    let map: Vec<f64> = util::par_map(threads, n, |i| {
-        if nz[i] {
-            let (mu, v, _) = row_prior(i);
-            disp::shrink(grid, &shape[i], &row(&d.counts, i), &mus[i], &d.x, p, (mu, v))
-        } else {
-            f64::NAN
-        }
-    });
+    let priors: Vec<f64> = (0..n).flat_map(|i| <[f64; 2]>::from((row_prior(i).0, row_prior(i).1))).collect();
+    let map = disp::Search { mu: &mus, ..search }.shrink(&shape, &priors, threads);
     let dispersion: Vec<f64> = (0..n)
         .map(|i| {
             let (mu, _, sd) = row_prior(i);

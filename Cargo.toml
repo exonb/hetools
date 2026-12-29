@@ -32,6 +32,7 @@ he_block = { path = "crates/he_block" }
 he_schema = { path = "crates/he_schema" }
 he_zip = { path = "crates/he_zip" }
 he_align = { path = "crates/he_align" }
+he_gpu = { path = "crates/he_gpu" }
 he_gpu_macro = { path = "crates/he_gpu_macro" }
 he_iv = { path = "crates/he_iv" }
 he_gtf = { path = "crates/he_gtf" }

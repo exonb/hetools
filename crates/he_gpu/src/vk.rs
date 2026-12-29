@@ -34,11 +34,15 @@ pub const ST_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 pub const ST_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 pub const ST_MEMORY_BARRIER: u32 = 46;
 
+pub const ST_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2: u32 = 1_000_059_006;
+pub const ST_MEMORY_BUDGET_PROPERTIES: u32 = 1_000_237_000;
+
 pub const API_1_1: u32 = (1 << 22) | (1 << 12);
 pub const DEVICE_TYPE_INTEGRATED: u32 = 1;
 pub const DEVICE_TYPE_DISCRETE: u32 = 2;
 pub const QUEUE_COMPUTE: u32 = 0x2;
 pub const MEM_DEVICE_LOCAL: u32 = 0x1;
+pub const HEAP_DEVICE_LOCAL: u32 = 0x1;
 pub const MEM_HOST_VISIBLE: u32 = 0x2;
 pub const MEM_HOST_COHERENT: u32 = 0x4;
 pub const MEM_HOST_CACHED: u32 = 0x8;
@@ -86,7 +90,7 @@ pub struct InstanceCreateInfo {
 pub struct DeviceProps(pub [u8; 1024]);
 impl DeviceProps {
     fn u32_at(&self, o: usize) -> u32 {
-        u32::from_ne_bytes(self.0[o..o + 4].try_into().unwrap())
+        u32::from_ne_bytes(std::array::from_fn(|i| self.0[o + i]))
     }
     pub fn device_type(&self) -> u32 {
         self.u32_at(16)
@@ -94,6 +98,11 @@ impl DeviceProps {
     pub fn name(&self) -> String {
         let s = &self.0[20..276];
         String::from_utf8_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(256)]).into_owned()
+    }
+    /// name, vendor, device, driver version, API version and pipeline cache UUID: what a compiled kernel depends on
+    pub fn id(&self) -> String {
+        let uuid: String = self.0[276..292].iter().map(|b| format!("{b:02x}")).collect();
+        format!("{} {:04x}:{:04x} driver {:#x} api {:#x} {uuid}", self.name(), self.u32_at(8), self.u32_at(12), self.u32_at(4), self.u32_at(0))
     }
     /// limits.maxStorageBufferRange (limits at 296, the 8th u32)
     pub fn max_storage_range(&self) -> u32 {
@@ -126,6 +135,26 @@ pub struct MemProps {
     pub types: [MemType; 32],
     pub n_heaps: u32,
     pub heaps: [MemHeap; 16],
+}
+/// VkPhysicalDeviceMemoryProperties2, VkPhysicalDeviceMemoryBudgetPropertiesEXT
+#[repr(C)]
+pub struct MemProps2 {
+    pub s_type: u32,
+    pub next: *mut c_void,
+    pub mem: MemProps,
+}
+#[repr(C)]
+pub struct MemBudget {
+    pub s_type: u32,
+    pub next: *mut c_void,
+    pub budget: [u64; 16],
+    pub usage: [u64; 16],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExtProps {
+    pub name: [u8; 256],
+    pub version: u32,
 }
 #[repr(C)]
 pub struct QueueCreateInfo {
@@ -356,6 +385,8 @@ table!(Inst, Ptr, {
     vkGetPhysicalDeviceProperties: fn(Ptr, *mut DeviceProps);
     vkGetPhysicalDeviceQueueFamilyProperties: fn(Ptr, *mut u32, *mut QueueFamily);
     vkGetPhysicalDeviceMemoryProperties: fn(Ptr, *mut MemProps);
+    vkGetPhysicalDeviceMemoryProperties2: fn(Ptr, *mut MemProps2);
+    vkEnumerateDeviceExtensionProperties: fn(Ptr, *const c_char, *mut u32, *mut ExtProps) -> Res;
     vkGetPhysicalDeviceFeatures: fn(Ptr, *mut [u32; 55]);
     vkCreateDevice: fn(Ptr, *const DeviceCreateInfo, Alloc, *mut Ptr) -> Res;
     vkGetDeviceProcAddr: fn(Ptr, *const c_char) -> Option<Pfn>;

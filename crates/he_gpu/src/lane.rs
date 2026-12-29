@@ -6,7 +6,9 @@
 //! come back as pieces, which the pool's threads take first and turn into results. Nothing is decided up front: whatever the
 //! device does not take, the pool does.
 
-use crate::dev::{Buf, Gpu, Kernel, SLOTS};
+use crate::audit::{self, Raw};
+use crate::dev::{Buf, Gpu, Kernel, SHORT, SLOTS};
+use crate::probe;
 use crate::types::{Arg, ColSrc, KernelDef, RagSrc};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -29,6 +31,12 @@ const FIRST: usize = 4096;
 const UP_PIECE: usize = 64 << 20;
 /// a submit not done after this long: the device is gone
 const GONE_S: f64 = 60.0;
+/// a kernel's trial: at most this many items (more than one workgroup), of about this much CPU time, tables up to this many bytes
+const TRY_ITEMS: usize = 96;
+const TRY_S: f64 = 0.02;
+const TRY_TABLES: usize = 128 << 20;
+/// the audit of a chunk stops after this share of the chunk's time
+const AUDIT_SHARE: f64 = 0.01;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -43,6 +51,8 @@ pub struct Launch<'a> {
     pub order: Option<&'a (dyn Fn(usize) -> u64 + Sync)>,
     pub max: u64,
     pub min: u64,
+    /// the item on the CPU as device words, for the trial and the audit
+    pub raw: Raw<'a>,
 }
 
 /// What the device computed for one item: its output words and its puts' words (in device memory, valid during `fin`).
@@ -86,14 +96,17 @@ impl Launch<'_> {
             device();
         }
         let Some(l) = (!POOL_ONLY.load(Relaxed)).then(lane).flatten().filter(|l| l.fits(k)) else {
+            ON_POOL.fetch_add(n as u64, Relaxed);
             return he_par::map_range(n, cpu);
         };
         let costs: Vec<u64> = he_par::map_range(n, self.cost);
         if costs.iter().sum::<u64>() < self.min {
+            ON_POOL.fetch_add(n as u64, Relaxed);
             return he_par::map_range(n, cpu);
         }
         let (mut dev, rest): (Vec<u32>, Vec<u32>) = (0..n as u32).partition(|&i| costs[i as usize] <= self.max);
         if dev.is_empty() {
+            ON_POOL.fetch_add(n as u64, Relaxed);
             return he_par::map_range(n, cpu);
         }
         if let Some(o) = self.order {
@@ -106,10 +119,12 @@ impl Launch<'_> {
         perm.extend(rest);
         let mut cum = Vec::with_capacity(n + 1);
         cum.push(0u64);
+        let mut sum = 0u64;
         for &i in &perm {
-            cum.push(cum.last().unwrap() + costs[i as usize]);
+            sum += costs[i as usize];
+            cum.push(sum);
         }
-        let req = Arc::new(Req::new(k, self.args, perm, cum, n_dev, dev_only));
+        let req = Arc::new(Req::new(l, k, self.args, self.raw, perm, cum, n_dev, dev_only));
         let out = Outs((0..n).map(|_| MaybeUninit::uninit()).collect());
         l.register(&req);
         let settle = Settle(l, &req);
@@ -134,6 +149,7 @@ fn work<O>(req: &Req, out: &Outs<O>, cpu: &(dyn Fn(usize) -> O + Sync), fin: &(d
     let k = req.k;
     loop {
         if let Some((mem, at, r)) = req.take_ready(w) {
+            ON_DEVICE.fetch_add(r.len() as u64, Relaxed);
             for pos in r {
                 let i = req.perm[pos] as usize;
                 let g = mem.got(k, at.wrapping_add(pos));
@@ -145,10 +161,12 @@ fn work<O>(req: &Req, out: &Outs<O>, cpu: &(dyn Fn(usize) -> O + Sync), fin: &(d
         if let Some(pos) = lock(&req.redo).pop() {
             let i = req.perm[pos] as usize;
             out.put(i, cpu(i));
+            ON_POOL.fetch_add(1, Relaxed);
             continue;
         }
         if let Some(r) = req.take_back(w) {
             let t = Instant::now();
+            ON_POOL.fetch_add(r.len() as u64, Relaxed);
             for pos in r.clone() {
                 let i = req.perm[pos] as usize;
                 out.put(i, cpu(i));
@@ -177,6 +195,13 @@ impl Drop for Settle<'_> {
 
 static POOL_ONLY: AtomicBool = AtomicBool::new(false);
 static DEVICE_ONLY: AtomicBool = AtomicBool::new(false);
+static ON_DEVICE: AtomicU64 = AtomicU64::new(0);
+static ON_POOL: AtomicU64 = AtomicU64::new(0);
+
+/// Items of all kernels so far: (computed by the device, by the pool).
+pub fn tally() -> (u64, u64) {
+    (ON_DEVICE.load(Relaxed), ON_POOL.load(Relaxed))
+}
 
 /// Leave every item the device may take to the device (`false`: both targets again), to compare the two targets.
 pub fn device_only(on: bool) {
@@ -251,7 +276,9 @@ impl Drop for SlotMem {
 /// A call as the lane sees it: its items in lane order and the caller's arguments (valid until the call returns, which waits
 /// for `flying` to reach zero).
 struct Req {
+    lane: &'static Lane,
     k: &'static KernelDef,
+    raw: Raw<'static>,
     args: &'static [Arg<'static>],
     /// the caller's index of each position; positions `..n_dev` may go to the device
     perm: Vec<u32>,
@@ -280,9 +307,10 @@ unsafe impl Send for Req {}
 unsafe impl Sync for Req {}
 
 impl Req {
-    fn new(k: &'static KernelDef, args: &[Arg], perm: Vec<u32>, cum: Vec<u64>, n_dev: usize, dev_only: bool) -> Req {
+    #[allow(clippy::too_many_arguments)]
+    fn new(lane: &'static Lane, k: &'static KernelDef, args: &[Arg], raw: Raw, perm: Vec<u32>, cum: Vec<u64>, n_dev: usize, dev_only: bool) -> Req {
         // SAFETY: the call does not return before the lane is done with the request (`Settle`)
-        let args: &'static [Arg<'static>] = unsafe { std::mem::transmute::<&[Arg], &'static [Arg<'static>]>(args) };
+        let (args, raw) = unsafe { (std::mem::transmute::<&[Arg], &'static [Arg<'static>]>(args), std::mem::transmute::<Raw, Raw<'static>>(raw)) };
         let (mut uni, mut tabs, mut lens, mut accs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for a in args {
             match a {
@@ -299,7 +327,9 @@ impl Req {
         uni.extend(accs.iter().map(|v| v.len() as u32));
         let back = perm.len();
         Req {
+            lane,
             k,
+            raw,
             args,
             perm,
             cum,
@@ -345,9 +375,14 @@ impl Req {
         }
         Some(got)
     }
+    /// the first position the pool may take, `front` the first not taken: with `device_only` the device's items are left to
+    /// it as long as it takes them
+    fn floor(&self, front: usize) -> usize {
+        if self.dev_only && self.lane.fits(self.k) { front.max(self.n_dev) } else { front }
+    }
     fn take_back(&self, w: usize) -> Option<Range<usize>> {
         let mut e = lock(&self.ends);
-        let floor = if self.dev_only { e.0.max(self.n_dev) } else { e.0 };
+        let floor = self.floor(e.0);
         let left = e.1.saturating_sub(floor);
         if left == 0 {
             return None;
@@ -359,8 +394,7 @@ impl Req {
     /// something a pool thread can take now
     fn has_work(&self) -> bool {
         let e = lock(&self.ends);
-        let floor = if self.dev_only { e.0.max(self.n_dev) } else { e.0 };
-        floor < e.1 || !lock(&self.ready).is_empty() || !lock(&self.redo).is_empty()
+        self.floor(e.0) < e.1 || !lock(&self.ready).is_empty() || !lock(&self.redo).is_empty()
     }
     fn finished(&self) -> bool {
         let e = lock(&self.ends);
@@ -395,11 +429,57 @@ struct Lane {
     q: Mutex<Vec<Arc<Req>>>,
     cv: Condvar,
     rates: Mutex<HashMap<usize, Rate>>,
+    /// kernels tried so far
+    verdicts: Mutex<HashMap<usize, Verdict>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Verdict {
+    /// its trial runs in a child process, since then
+    Trying(Instant),
+    Good,
+    /// it crashed the driver or computed something else than the CPU: on the pool from then on
+    Bad,
 }
 
 impl Lane {
     fn fits(&self, k: &KernelDef) -> bool {
-        self.state.load(Acquire) == UP && self.caps.get().is_some_and(|&(i, f)| (!k.int64 || i) && (!k.float64 || f))
+        self.state.load(Acquire) == UP && self.caps.get().is_some_and(|&(i, f)| (!k.int64 || i) && (!k.float64 || f)) && self.verdict(k) != Some(Verdict::Bad)
+    }
+    fn verdict(&self, k: &KernelDef) -> Option<Verdict> {
+        lock(&self.verdicts).get(&(k as *const KernelDef as usize)).copied()
+    }
+    /// A kernel's verdict, the first `Bad` final (and told: `why`); the lane and the waiting calls look again.
+    fn judge(&self, k: &KernelDef, v: Verdict, why: &str) {
+        {
+            let mut m = lock(&self.verdicts);
+            let old = m.entry(k as *const KernelDef as usize).or_insert(v);
+            if *old == Verdict::Bad {
+                return;
+            }
+            *old = v;
+        }
+        if v == Verdict::Bad {
+            eprintln!("he_gpu: kernel {}: {why}; on the CPU from here", k.name);
+        }
+        drop(lock(&self.q));
+        self.cv.notify_all();
+        he_par::global().wake();
+    }
+    /// Trials that take too long are over.
+    fn expire(&self) {
+        let late: Vec<usize> = lock(&self.verdicts).iter().filter(|(_, v)| matches!(v, Verdict::Trying(t) if t.elapsed().as_secs_f64() > probe::GIVE_UP_S)).map(|x| *x.0).collect();
+        for k in late {
+            // SAFETY: the keys are addresses of `KernelDef` statics
+            self.judge(unsafe { &*(k as *const KernelDef) }, Verdict::Bad, "no result of its trial");
+        }
+    }
+    /// A pending call whose kernel has not been tried, held (`flying`) until its trial is laid out.
+    fn untried(&self) -> Option<Arc<Req>> {
+        let q = lock(&self.q);
+        let r = q.iter().find(|r| !r.stop.load(Acquire) && self.verdict(r.k).is_none())?;
+        r.flying.fetch_add(1, AcqRel);
+        Some(r.clone())
     }
     fn register(&self, r: &Arc<Req>) {
         lock(&self.q).push(r.clone());
@@ -424,11 +504,11 @@ impl Lane {
     /// The next chunk: from the fronts of the requests of the first one's kernel and tables whose resident tables are up, about
     /// TARGET_S of work but at least FILL items, never past HARD_S, the device's share of what is left, `scr` scratch / put
     /// words or the workgroup limit. Each taken request's `flying` is raised.
-    fn take(&self, ready: &HashSet<u64>, scr: u64) -> Batch {
+    fn take(&self, ready: &HashSet<u64>, scr: u64, range: u64) -> Batch {
         let q = lock(&self.q);
         let usable = |r: &Req| {
             let e = lock(&r.ends);
-            !r.stop.load(Acquire) && e.0 < e.1.min(r.n_dev) && r.tabs.iter().all(|t| t.2 == 0 || ready.contains(&t.2))
+            !r.stop.load(Acquire) && self.verdict(r.k) == Some(Verdict::Good) && e.0 < e.1.min(r.n_dev) && r.tabs.iter().all(|t| t.2 == 0 || ready.contains(&t.2))
         };
         let Some(first) = q.iter().find(|r| usable(r)) else {
             return Vec::new();
@@ -441,6 +521,9 @@ impl Lane {
         let rate = self.rate(k);
         let width = he_par::width().max(1) as f64;
         let (soft, hard, most) = if rate.gpu > 0.0 { (rate.gpu * TARGET_S, rate.gpu * HARD_S, WG * GROUPS_MAX) } else { (f64::MAX, f64::MAX, FIRST) };
+        // no buffer past what a binding spans
+        let most = most.min((range / 4 / k.rec.max(k.out_words).max(1) as u64) as usize);
+        let mut dwords = 0u64;
         let (mut cost, mut words, mut pwords, mut n) = (0u64, 0u64, 0u64, 0usize);
         let mut out: Batch = Vec::new();
         for r in q.iter() {
@@ -468,14 +551,16 @@ impl Lane {
                 let w: u64 = k.scrs.iter().map(|&(ri, add, ww)| (rags[ri as usize].elems(i) as u64 + add as u64) * ww as u64).sum();
                 let pl: Vec<u32> = lens.iter().map(|f| f(i) as u32).collect();
                 let pw: u64 = pl.iter().zip(k.puts).map(|(&l, &(_, ww))| l as u64 * ww as u64).sum();
+                let dw: u64 = rags.iter().zip(k.rags).map(|(s, &(_, b))| (s.elems(i) as u64 * b as u64).div_ceil(4)).sum();
                 let next = (cost + c) as f64;
                 let mine = (cost - before + c) as f64;
-                if n > 0 && ((next > soft && n >= FILL) || next > hard || (mine > share && j > start) || words + w > scr || pwords + pw > scr || n == most) {
+                if n > 0 && ((next > soft && n >= FILL) || next > hard || (mine > share && j > start) || words + w > scr || (dwords + dw) * 4 > range || pwords + pw > scr || n == most) {
                     break true;
                 }
                 plens.extend(pl);
                 cost += c;
                 words += w;
+                dwords += dw;
                 pwords += pw;
                 n += 1;
                 j += 1;
@@ -548,6 +633,7 @@ fn lane() -> Option<&'static Lane> {
             q: Mutex::new(Vec::new()),
             cv: Condvar::new(),
             rates: Mutex::new(HashMap::new()),
+            verdicts: Mutex::new(HashMap::new()),
         }));
         let spawned = std::thread::Builder::new().name("he_gpu".into()).spawn(move || match Ctx::new(&want) {
             Ok(ctx) => {
@@ -560,11 +646,12 @@ fn lane() -> Option<&'static Lane> {
                 STOPPED.store(true, Release);
             }
             Err(e) => {
-                if want.eq_ignore_ascii_case("list") {
+                if want.eq_ignore_ascii_case("list") || e.ends_with(SHORT) {
                     eprintln!("he_gpu: {e}");
                 }
                 lane.state.store(DEAD, Release);
                 lock(&UPS).pending.clear();
+                he_par::global().wake();
             }
         });
         if spawned.is_err() {
@@ -613,26 +700,49 @@ fn serve(lane: &'static Lane, mut ctx: Ctx) {
         if stop && fly.iter().all(|f| f.is_none()) {
             return;
         }
+        // (a net for builds that unwind; nothing in here is meant to panic)
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
             // finished submits: results to their requests
             for s in 0..SLOTS {
-                let Some((_, t)) = &fly[s] else { continue };
-                if !ctx.gpu.done(s)? {
-                    if t.elapsed().as_secs_f64() > GONE_S {
-                        return Err("GPU timeout".into());
+                let Some((f, t)) = fly[s].take() else { continue };
+                let done = ctx.gpu.done(s);
+                if !matches!(done, Ok(true)) {
+                    let late = t.elapsed().as_secs_f64() > GONE_S;
+                    fly[s] = Some((f, t));
+                    match done {
+                        Err(e) => return Err(e),
+                        _ if late => return Err("GPU timeout".into()),
+                        _ => continue,
                     }
-                    continue;
                 }
-                let (f, t) = fly[s].take().unwrap();
                 match f {
                     Flight::Run { batch, cost, n, n_put, t0 } => {
                         let secs = t0.elapsed().as_secs_f64();
-                        let k = batch[0].req.k;
-                        if trace {
-                            eprintln!("he_gpu: {} {n} items, cost {:.3e}: {:.1} ms (device {:.1})", k.name, cost as f64, secs * 1e3, t.elapsed().as_secs_f64() * 1e3);
+                        let Some(k) = batch.first().map(|b| b.req.k) else { continue };
+                        let device = t.elapsed().as_secs_f64();
+                        let ta = Instant::now();
+                        match ctx.audit(s, &batch, n, n_put, secs) {
+                            Ok(mem) if lane.verdict(k) == Some(Verdict::Good) => {
+                                if trace {
+                                    eprintln!("he_gpu: {} {n} items, cost {:.3e}: {:.1} ms (device {:.1}, audit {:.3})", k.name, cost as f64, secs * 1e3, device * 1e3, ta.elapsed().as_secs_f64() * 1e3);
+                                }
+                                lane.note_gpu(k, cost, secs);
+                                match ctx.hand_back(s, mem, batch) {
+                                    Ok(w) => held[s] = w,
+                                    Err((e, batch)) => {
+                                        fail(&batch);
+                                        return Err(e);
+                                    }
+                                }
+                            }
+                            // dropped while this chunk was running
+                            Ok(_) => fail(&batch),
+                            Err(e) => {
+                                probe::forget(&ctx.record(k));
+                                lane.judge(k, Verdict::Bad, &e);
+                                fail(&batch);
+                            }
                         }
-                        lane.note_gpu(k, cost, secs);
-                        held[s] = ctx.hand_back(s, batch, n, n_put);
                     }
                     Flight::Up { id, last } => {
                         if last {
@@ -645,9 +755,15 @@ fn serve(lane: &'static Lane, mut ctx: Ctx) {
             if !stop {
                 ctx.drop_gone(&up);
             }
+            lane.expire();
+            if let Some(r) = if stop { None } else { lane.untried() } {
+                ctx.try_out(lane, &r);
+                r.flying.fetch_sub(1, AcqRel);
+                he_par::global().wake();
+            }
             // a free slot: the next chunk, else the next piece of an upload
             if let Some(s) = (0..SLOTS).find(|&s| !stop && fly[s].is_none() && held[s].strong_count() == 0) {
-                let batch = lane.take(&ctx.ready, ctx.scr_words);
+                let batch = lane.take(&ctx.ready, ctx.scr_words, ctx.gpu.max_range);
                 if !batch.is_empty() {
                     let t0 = Instant::now();
                     match ctx.pack(s, &batch) {
@@ -687,6 +803,7 @@ fn serve(lane: &'static Lane, mut ctx: Ctx) {
             }
         }
         lock(&UPS).pending.clear();
+        he_par::global().wake();
         return;
     }
 }
@@ -731,7 +848,175 @@ impl Hasher for AddrHash {
 type Up<'a> = (&'a Buf, &'a Buf, u64, u64);
 type Down<'a> = (&'a Buf, &'a Buf, u64);
 
-struct Ctx {
+/// A batch as laid out.
+struct Laid {
+    cost: u64,
+    n: usize,
+    n_put: usize,
+    groups: usize,
+    scr_words: u64,
+    /// buffers with contents: (B_*, words)
+    up: Vec<(usize, usize)>,
+}
+
+/// Where a batch is laid out: a slot's mapped buffers, or plain memory (a trial).
+trait Mem {
+    /// buffer `i` as `n` words; asked for once per batch and buffer
+    fn words(&mut self, i: usize, n: usize) -> Result<&'static mut [u32], String>;
+    /// the resident table is on the device already
+    fn holds(&self, id: u64) -> bool;
+    /// the most bytes one buffer may have
+    fn range(&self) -> u64;
+}
+
+struct Slot<'a>(&'a mut Ctx, usize);
+impl Mem for Slot<'_> {
+    fn words(&mut self, i: usize, n: usize) -> Result<&'static mut [u32], String> {
+        self.0.words(self.1, i, n)
+    }
+    fn holds(&self, id: u64) -> bool {
+        id != 0
+    }
+    fn range(&self) -> u64 {
+        self.0.gpu.max_range
+    }
+}
+
+#[derive(Default)]
+struct Heap(Vec<Vec<u32>>);
+impl Mem for Heap {
+    fn words(&mut self, i: usize, n: usize) -> Result<&'static mut [u32], String> {
+        if self.0.len() <= i {
+            self.0.resize_with(i + 1, Vec::new);
+        }
+        self.0[i] = vec![0; n];
+        // SAFETY: the vector's own buffer, which stays where it is; it is read only after `lay`, when the slice is gone
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.0[i].as_mut_ptr(), n) })
+    }
+    fn holds(&self, _: u64) -> bool {
+        false
+    }
+    fn range(&self) -> u64 {
+        1 << 30
+    }
+}
+
+/// Lay a batch out: records, rag words, uniforms, puts, scratch bases, tables and accumulators.
+fn lay(batch: &Batch, mem: &mut dyn Mem) -> Result<Laid, String> {
+    let first = &batch.first().ok_or("an empty batch")?.req;
+    let k = first.k;
+    let range = mem.range();
+    let fits = |words: u64, what: &str| if words * 4 <= range { Ok(words as usize) } else { Err(format!("kernel {}: {} MB of {what} in one dispatch", k.name, words >> 18)) };
+    let rec = k.rec as usize;
+    let n: usize = batch.iter().map(|t| t.pos.len()).sum();
+    fits(n as u64 * k.out_words as u64, "results")?;
+    let n_items = fits(n as u64 * rec as u64, "items")?;
+    let items = mem.words(B_ITEMS, n_items)?;
+    items.fill(0);
+    // rags: each distinct slice once, word-aligned (offsets first, then the copies)
+    let mut distinct: Vec<(*const u8, usize, u32)> = Vec::new();
+    let mut d_words = 0u64;
+    for (ri, &(slot, _)) in k.rags.iter().enumerate() {
+        let mut at: HashMap<(usize, usize), u32, BuildHasherDefault<AddrHash>> = HashMap::default();
+        let mut j = 0;
+        for t in batch {
+            let src = t.req.rags().nth(ri).ok_or("a rag is missing")?;
+            for pos in t.pos.clone() {
+                let i = t.req.perm[pos] as usize;
+                let b = src.bytes(i);
+                let off = *at.entry((b.as_ptr() as usize, b.len())).or_insert_with(|| {
+                    let o = d_words as u32;
+                    distinct.push((b.as_ptr(), b.len(), o));
+                    d_words += b.len().div_ceil(4) as u64;
+                    o
+                });
+                items[j * rec + slot as usize] = off;
+                items[j * rec + slot as usize + 1] = src.elems(i) as u32;
+                j += 1;
+            }
+        }
+    }
+    let n_data = fits(d_words, "slices")?;
+    let data = mem.words(B_DATA, n_data)?;
+    for &(p, len, o) in &distinct {
+        let dst = &mut data[o as usize..o as usize + len.div_ceil(4)];
+        if let Some(l) = dst.last_mut() {
+            *l = 0;
+        }
+        // SAFETY: the caller's slice (pending request), into its words
+        unsafe { std::ptr::copy_nonoverlapping(p, dst.as_mut_ptr() as *mut u8, len) };
+    }
+    // columns, uniform bases, puts
+    let n_uni = batch.iter().map(|t| t.req.uni.len()).sum::<usize>().max(1);
+    let uni = mem.words(B_UNI, n_uni)?;
+    let (mut j, mut u0, mut p0, mut cost) = (0usize, 0usize, 0u64, 0u64);
+    for t in batch {
+        let r = &t.req;
+        uni[u0..u0 + r.uni.len()].copy_from_slice(&r.uni);
+        let cols: Vec<_> = r.cols().collect();
+        for (q, pos) in t.pos.clone().enumerate() {
+            let i = r.perm[pos] as usize;
+            let rw = &mut items[j * rec..(j + 1) * rec];
+            rw[0] = u0 as u32;
+            for (c, &(slot, w)) in cols.iter().zip(k.cols) {
+                c.put(i, &mut rw[slot as usize..(slot + w) as usize]);
+            }
+            for (&(slot, w), &len) in k.puts.iter().zip(&t.plens[q * k.puts.len()..]) {
+                rw[slot as usize] = p0 as u32;
+                rw[slot as usize + 1] = len;
+                p0 += len as u64 * w as u64;
+            }
+            j += 1;
+        }
+        cost += r.cum[t.pos.end] - r.cum[t.pos.start];
+        u0 += r.uni.len();
+    }
+    let n_put = fits(p0, "puts")?.max(1);
+    mem.words(B_PUT, n_put)?.fill(0);
+    // scratch: per workgroup and scratch parameter, 64 lanes x the group's longest
+    let ns = k.scrs.len();
+    let groups = n.div_ceil(WG);
+    let n_grp = (groups * ns).max(1);
+    let grp = mem.words(B_GRP, n_grp)?;
+    let mut base = 0u64;
+    if ns > 0 {
+        let mut lens: Vec<u64> = Vec::with_capacity(n * ns);
+        for t in batch {
+            let rags: Vec<_> = t.req.rags().collect();
+            for pos in t.pos.clone() {
+                let i = t.req.perm[pos] as usize;
+                lens.extend(k.scrs.iter().map(|&(r, add, w)| (rags[r as usize].elems(i) as u64 + add as u64) * w as u64));
+            }
+        }
+        for (g, group) in lens.chunks(WG * ns).enumerate() {
+            for sc in 0..ns {
+                grp[g * ns + sc] = base as u32;
+                base += WG as u64 * group.iter().skip(sc).step_by(ns).max().copied().unwrap_or(0);
+            }
+        }
+        fits(base, "scratch")?;
+    }
+    let mut up = vec![(B_ITEMS, n_items), (B_DATA, n_data), (B_UNI, n_uni), (B_GRP, n_grp), (B_PUT, n_put)];
+    // tables: resident ones are up (`take`), the others copied with every dispatch; accumulators start at zero
+    for (t, &(p, len, id)) in first.tabs.iter().enumerate() {
+        if mem.holds(id) {
+            continue;
+        }
+        let nw = fits(len.div_ceil(4) as u64, "tables")?.max(1);
+        let w = mem.words(B_TAB + t, nw)?;
+        // SAFETY: the table of a pending request
+        unsafe { std::ptr::copy_nonoverlapping(p, w.as_mut_ptr() as *mut u8, len) };
+        up.push((B_TAB + t, nw));
+    }
+    for (a, v) in first.accs.iter().enumerate() {
+        let (i, nw) = (B_TAB + k.n_tab as usize + a, v.len().max(1));
+        mem.words(i, nw)?.fill(0);
+        up.push((i, nw));
+    }
+    Ok(Laid { cost, n, n_put, groups, scr_words: base, up })
+}
+
+pub(crate) struct Ctx {
     gpu: Gpu,
     kernels: HashMap<usize, Kernel>,
     /// per slot: mapped host buffers and their device copies (none when direct), by B_*
@@ -742,6 +1027,8 @@ struct Ctx {
     ready: HashSet<u64>,
     /// scratch words one dispatch may use
     scr_words: u64,
+    /// chunks audited (moves the audited positions)
+    audits: u64,
 }
 
 /// `n` words of a mapped buffer
@@ -753,12 +1040,17 @@ unsafe fn words<'a>(b: &Buf, n: usize) -> &'a mut [u32] {
     unsafe { std::slice::from_raw_parts_mut(b.ptr as *mut u32, n) }
 }
 
+/// buffer `i` of a slot's list
+fn at(v: &[Option<Buf>], i: usize) -> Result<&Buf, String> {
+    v.get(i).and_then(|b| b.as_ref()).ok_or_else(|| format!("buffer {i} is not there"))
+}
+
 impl Ctx {
-    fn new(want: &str) -> Result<Ctx, String> {
+    pub fn new(want: &str) -> Result<Ctx, String> {
         let gpu = Gpu::open(want)?;
         let scr_words = gpu.max_range.min(1 << 30) / 4;
         let none = || (0..SLOTS).map(|_| Vec::new()).collect();
-        Ok(Ctx { gpu, kernels: HashMap::new(), host: none(), dev: none(), resident: HashMap::new(), ready: HashSet::new(), scr_words })
+        Ok(Ctx { gpu, kernels: HashMap::new(), host: none(), dev: none(), resident: HashMap::new(), ready: HashSet::new(), scr_words, audits: 0 })
     }
 
     /// buffer `i` of slot `s` holds at least `bytes`: scratch on the device only; the rest a mapped host buffer (and a device
@@ -791,7 +1083,7 @@ impl Ctx {
         self.ensure(s, i, (n * 4) as u64)?;
         // SAFETY: mapped, at least n words; the slot is free (not submitted, no piece reads it), and the slice is not used
         // after the buffer could be replaced (each buffer is sized once per pack, before its slice is taken)
-        Ok(unsafe { words(self.host[s][i].as_ref().unwrap(), n) })
+        Ok(unsafe { words(at(&self.host[s], i)?, n) })
     }
 
     /// free the device copies of dropped tables (not those a submitted upload is still writing)
@@ -822,11 +1114,11 @@ impl Ctx {
         let last = done + m == len;
         if last {
             u.pending.pop_front();
-        } else {
-            u.pending[0].3 += m;
+        } else if let Some(f) = u.pending.front_mut() {
+            f.3 += m;
         }
         if self.gpu.direct {
-            let dst = self.resident[&id].ptr;
+            let dst = self.table(id)?.ptr;
             // SAFETY: the table lives (its drop waits for this lock); the buffer holds len bytes
             unsafe { std::ptr::copy_nonoverlapping((p as *const u8).add(done), dst.add(done), m) };
             if last {
@@ -838,194 +1130,249 @@ impl Ctx {
         // SAFETY: as above; the staging buffer holds m bytes
         unsafe { std::ptr::copy_nonoverlapping((p as *const u8).add(done), stage.as_mut_ptr() as *mut u8, m) };
         drop(u);
-        let up = [(self.host[s][B_DATA].as_ref().unwrap(), &self.resident[&id], m.div_ceil(4) as u64 * 4, done as u64)];
+        let up = [(at(&self.host[s], B_DATA)?, self.table(id)?, m.div_ceil(4) as u64 * 4, done as u64)];
         self.gpu.submit(s, None, &[], &[], 0, &up, &[])?;
         Ok(Some(Flight::Up { id, last }))
     }
 
-    /// Lay the batch out in slot `s`'s buffers and submit it; (cost, items, put words).
-    fn pack(&mut self, s: usize, batch: &Batch) -> Result<(u64, usize, usize), String> {
-        let k = batch[0].req.k;
-        let kid = k as *const KernelDef as usize;
-        if !self.kernels.contains_key(&kid) {
-            if let Some(d) = std::env::var_os("HE_GPU_DUMP") {
-                let b: Vec<u8> = k.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
-                let _ = std::fs::write(std::path::Path::new(&d).join(format!("{}.spv", k.name)), b);
-            }
-            let kern = self.gpu.kernel(k.spirv, B_TAB as u32 + k.n_tab + k.n_acc, 4)?;
-            self.kernels.insert(kid, kern);
-        }
-        let rec = k.rec as usize;
-        let n: usize = batch.iter().map(|t| t.pos.len()).sum();
-        let items = self.words(s, B_ITEMS, n * rec)?;
-        items.fill(0);
-        // rags: each distinct slice once, word-aligned (offsets first, then the copies)
-        let mut distinct: Vec<(*const u8, usize, u32)> = Vec::new();
-        let mut d_words = 0u32;
-        for (ri, &(slot, _)) in k.rags.iter().enumerate() {
-            let mut at: HashMap<(usize, usize), u32, BuildHasherDefault<AddrHash>> = HashMap::default();
-            let mut j = 0;
-            for t in batch {
-                let src = t.req.rags().nth(ri).unwrap();
-                for pos in t.pos.clone() {
-                    let i = t.req.perm[pos] as usize;
-                    let b = src.bytes(i);
-                    let off = *at.entry((b.as_ptr() as usize, b.len())).or_insert_with(|| {
-                        let o = d_words;
-                        distinct.push((b.as_ptr(), b.len(), o));
-                        d_words += b.len().div_ceil(4) as u32;
-                        o
-                    });
-                    items[j * rec + slot as usize] = off;
-                    items[j * rec + slot as usize + 1] = src.elems(i) as u32;
-                    j += 1;
-                }
-            }
-        }
-        let data = self.words(s, B_DATA, d_words as usize)?;
-        for &(p, len, o) in &distinct {
-            let dst = &mut data[o as usize..o as usize + len.div_ceil(4)];
-            if let Some(l) = dst.last_mut() {
-                *l = 0;
-            }
-            // SAFETY: the caller's slice (pending request), into its words
-            unsafe { std::ptr::copy_nonoverlapping(p, dst.as_mut_ptr() as *mut u8, len) };
-        }
-        // columns, uniform bases, puts
-        let n_uni: usize = batch.iter().map(|t| t.req.uni.len()).sum();
-        let uni = self.words(s, B_UNI, n_uni.max(1))?;
-        let (mut j, mut u0, mut p0, mut cost) = (0usize, 0u32, 0u32, 0u64);
-        for t in batch {
-            let r = &t.req;
-            uni[u0 as usize..u0 as usize + r.uni.len()].copy_from_slice(&r.uni);
-            let cols: Vec<_> = r.cols().collect();
-            for (q, pos) in t.pos.clone().enumerate() {
-                let i = r.perm[pos] as usize;
-                let rw = &mut items[j * rec..(j + 1) * rec];
-                rw[0] = u0;
-                for (c, &(slot, w)) in cols.iter().zip(k.cols) {
-                    c.put(i, &mut rw[slot as usize..(slot + w) as usize]);
-                }
-                for (p, &(slot, w)) in k.puts.iter().enumerate() {
-                    let len = t.plens[q * k.puts.len() + p];
-                    rw[slot as usize] = p0;
-                    rw[slot as usize + 1] = len;
-                    p0 += len * w;
-                }
-                j += 1;
-            }
-            cost += r.cum[t.pos.end] - r.cum[t.pos.start];
-            u0 += r.uni.len() as u32;
-        }
-        let n_put = p0 as usize;
-        self.words(s, B_PUT, n_put.max(1))?.fill(0);
-        // scratch: per workgroup and scratch parameter, 64 lanes x the group's longest
-        let ns = k.scrs.len();
-        let groups = n.div_ceil(WG);
-        let grp = self.words(s, B_GRP, (groups * ns).max(1))?;
-        let mut base = 0u64;
-        if ns > 0 {
-            let mut lens: Vec<u64> = Vec::with_capacity(n * ns);
-            for t in batch {
-                let rags: Vec<_> = t.req.rags().collect();
-                for pos in t.pos.clone() {
-                    let i = t.req.perm[pos] as usize;
-                    lens.extend(k.scrs.iter().map(|&(r, add, w)| (rags[r as usize].elems(i) as u64 + add as u64) * w as u64));
-                }
-            }
-            for g in 0..groups {
-                for sc in 0..ns {
-                    grp[g * ns + sc] = base as u32;
-                    let m = (g * WG..((g + 1) * WG).min(n)).map(|j| lens[j * ns + sc]).max().unwrap_or(0);
-                    base += WG as u64 * m;
-                }
-            }
-        }
-        // tables: resident ones are up (`take`), the others copied with every dispatch; accumulators start at zero
-        let first = &batch[0].req;
-        for (t, &(p, len, id)) in first.tabs.iter().enumerate() {
-            if id == 0 {
-                let w = self.words(s, B_TAB + t, len.div_ceil(4).max(1))?;
-                // SAFETY: the table of a pending request
-                unsafe { std::ptr::copy_nonoverlapping(p, w.as_mut_ptr() as *mut u8, len) };
-            }
-        }
-        let n_tab = k.n_tab as usize;
-        for (a, v) in first.accs.iter().enumerate() {
-            self.words(s, B_TAB + n_tab + a, v.len().max(1))?.fill(0);
-        }
-        let out_bytes = (n * k.out_words as usize * 4) as u64;
-        self.ensure(s, B_OUT, out_bytes)?;
-        self.ensure(s, B_SCR, base * 4)?;
-        let direct = self.gpu.direct;
-        let nb = B_TAB + n_tab + k.n_acc as usize;
-        let res_id = |i: usize| if (B_TAB..B_TAB + n_tab).contains(&i) { first.tabs[i - B_TAB].2 } else { 0 };
-        let (host, dev) = (&self.host[s], &self.dev[s]);
-        let binds: Vec<&Buf> = (0..nb)
-            .map(|i| match res_id(i) {
-                0 if direct && i != B_SCR => host[i].as_ref().unwrap(),
-                0 => dev[i].as_ref().unwrap(),
-                id => &self.resident[&id],
-            })
-            .collect();
-        let (up, down): (Vec<Up>, Vec<Down>) = if direct {
-            (Vec::new(), Vec::new())
-        } else {
-            let mut sizes: Vec<(usize, u64)> = vec![(B_ITEMS, (n * rec * 4) as u64), (B_DATA, d_words as u64 * 4), (B_UNI, (n_uni * 4) as u64), (B_GRP, (groups * ns * 4) as u64), (B_PUT, (n_put.max(1) * 4) as u64)];
-            for (t, &(_, len, id)) in first.tabs.iter().enumerate() {
-                if id == 0 {
-                    sizes.push((B_TAB + t, (len.div_ceil(4).max(1) * 4) as u64));
-                }
-            }
-            for (a, v) in first.accs.iter().enumerate() {
-                sizes.push((B_TAB + n_tab + a, (v.len().max(1) * 4) as u64));
-            }
-            let up = sizes.iter().map(|&(i, b)| (host[i].as_ref().unwrap(), dev[i].as_ref().unwrap(), b, 0)).collect();
-            let mut down = vec![(dev[B_OUT].as_ref().unwrap(), host[B_OUT].as_ref().unwrap(), out_bytes), (dev[B_PUT].as_ref().unwrap(), host[B_PUT].as_ref().unwrap(), (n_put.max(1) * 4) as u64)];
-            for (a, v) in first.accs.iter().enumerate() {
-                let i = B_TAB + n_tab + a;
-                down.push((dev[i].as_ref().unwrap(), host[i].as_ref().unwrap(), (v.len().max(1) * 4) as u64));
-            }
-            (up, down)
-        };
-        self.gpu.submit(s, Some(&self.kernels[&kid]), &binds, &(n as u32).to_le_bytes(), groups as u32, &up, &down)?;
-        Ok((cost, n, n_put))
+    fn table(&self, id: u64) -> Result<&Buf, String> {
+        self.resident.get(&id).ok_or_else(|| "a resident table is not there".to_string())
     }
 
-    /// A finished dispatch of slot `s`: accumulator sums into the caller's arrays, the results to the requests as pieces. The
-    /// slot is free again once the returned `Weak` is dead.
-    fn hand_back(&mut self, s: usize, batch: Batch, n: usize, n_put: usize) -> Weak<SlotMem> {
-        let k = batch[0].req.k;
+    /// Lay the batch out in slot `s`'s buffers and submit it; (cost, items, put words).
+    fn pack(&mut self, s: usize, batch: &Batch) -> Result<(u64, usize, usize), String> {
+        let l = lay(batch, &mut Slot(self, s))?;
+        let first = &batch.first().ok_or("an empty batch")?.req;
+        let k = first.k;
+        let kid = k as *const KernelDef as usize;
+        let n_out = l.n * k.out_words as usize;
+        self.ensure(s, B_OUT, n_out as u64 * 4)?;
+        self.ensure(s, B_SCR, l.scr_words * 4)?;
+        let mut down = vec![(B_OUT, n_out), (B_PUT, l.n_put)];
+        down.extend(first.accs.iter().zip(B_TAB + k.n_tab as usize..).map(|(v, i)| (i, v.len().max(1))));
+        let n_bind = B_TAB + (k.n_tab + k.n_acc) as usize;
+        let ids: Vec<u64> = (0..n_bind).map(|i| i.checked_sub(B_TAB).and_then(|t| first.tabs.get(t)).map_or(0, |t| t.2)).collect();
+        if !self.kernels.contains_key(&kid) {
+            let kern = self.gpu.kernel(k.spirv, n_bind as u32, 4)?;
+            self.kernels.insert(kid, kern);
+        }
+        let kern = self.kernels.get(&kid).ok_or("the kernel is not there")?;
+        self.submit(s, kern, l.n, l.groups, &ids, &l.up, &down)?;
+        Ok((l.cost, l.n, l.n_put))
+    }
+
+    /// Dispatch on slot `s`'s buffers (`ids`: per binding a resident table's, or 0), the words of `up` copied to the device
+    /// before and those of `down` back after it.
+    #[allow(clippy::too_many_arguments)]
+    fn submit(&self, s: usize, kern: &Kernel, n: usize, groups: usize, ids: &[u64], up: &[(usize, usize)], down: &[(usize, usize)]) -> Result<(), String> {
+        let direct = self.gpu.direct;
+        let (host, dev) = (&self.host[s], &self.dev[s]);
+        let binds: Vec<&Buf> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| match id {
+                0 if direct && i != B_SCR => at(host, i),
+                0 => at(dev, i),
+                id => self.table(id),
+            })
+            .collect::<Result<_, _>>()?;
+        let (mut ups, mut downs): (Vec<Up>, Vec<Down>) = (Vec::new(), Vec::new());
+        if !direct {
+            for &(i, w) in up {
+                ups.push((at(host, i)?, at(dev, i)?, w as u64 * 4, 0));
+            }
+            for &(i, w) in down {
+                downs.push((at(dev, i)?, at(host, i)?, w as u64 * 4));
+            }
+        }
+        self.gpu.submit(s, Some(kern), &binds, &(n as u32).to_le_bytes(), groups as u32, &ups, &downs)
+    }
+
+    /// The other side of `try_out`, in the child process: the job's module compiled, and run on its buffers.
+    pub fn trial(&mut self, job: &probe::Job) -> Result<Vec<Vec<u32>>, String> {
+        let kern = self.gpu.kernel(&job.spirv, job.binds.len() as u32, 4)?;
+        if job.groups == 0 {
+            return Ok(Vec::new());
+        }
+        let (mut up, mut down) = (Vec::new(), Vec::new());
+        for (i, b) in job.binds.iter().enumerate() {
+            if i == B_SCR {
+                self.ensure(0, i, b.words as u64 * 4)?;
+                continue;
+            }
+            let w = self.words(0, i, b.words.max(b.up.len()))?;
+            w[..b.up.len()].copy_from_slice(&b.up);
+            if !b.up.is_empty() {
+                up.push((i, b.up.len()));
+            }
+            if b.down {
+                down.push((i, b.words));
+            }
+        }
+        self.submit(0, &kern, job.n as usize, job.groups as usize, &vec![0; job.binds.len()], &up, &down)?;
+        while !self.gpu.done(0)? {
+            self.gpu.wait_any(&[0], 100_000_000)?;
+        }
+        // SAFETY: the submit is done; the buffers hold their words
+        down.iter().map(|&(i, w)| Ok(unsafe { words(at(&self.host[0], i)?, w) }.to_vec())).collect()
+    }
+
+    /// The name of a kernel's passed trial on this device.
+    fn record(&self, k: &KernelDef) -> String {
+        probe::record(&self.gpu.id, k.name, k.spirv)
+    }
+
+    /// A kernel seen for the first time: passed before, or its trial begins (DESIGN.md): the first items of the call computed
+    /// here and laid out, a side thread to run them in a child process and compare.
+    fn try_out(&self, lane: &'static Lane, req: &Arc<Req>) {
+        let k = req.k;
+        if let Some(d) = std::env::var_os("HE_GPU_DUMP") {
+            let b: Vec<u8> = k.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = std::fs::write(std::path::Path::new(&d).join(format!("{}.spv", k.name)), b);
+        }
+        let rec = self.record(k);
+        if probe::passed(&rec) {
+            return lane.judge(k, Verdict::Good, "");
+        }
+        if !probe::able() {
+            return lane.judge(k, Verdict::Bad, "no child process can try it (he_gpu is not part of the executable)");
+        }
+        let t = Instant::now();
+        let sums = audit::accs(req.accs.iter().map(|v| v.len()));
+        let size = req.tabs.iter().map(|t| t.1).sum::<usize>() + req.accs.iter().map(|v| v.len() * 4).sum::<usize>();
+        let most = if size <= TRY_TABLES { TRY_ITEMS.min(req.n_dev) } else { 0 };
+        let mut wants = Vec::new();
+        while wants.len() < most && (wants.is_empty() || t.elapsed().as_secs_f64() < TRY_S) {
+            wants.push(audit::want(k, req.raw, req.perm[wants.len()] as usize, &sums));
+        }
+        let (job, n) = match self.job(req, wants.len()) {
+            Ok(j) => (j, wants.len()),
+            Err(e) => return lane.judge(k, Verdict::Bad, &e),
+        };
+        lane.judge(k, Verdict::Trying(Instant::now()), "");
+        let trace = std::env::var_os("HE_GPU_TRACE").is_some();
+        let side = move || {
+            let r = probe::run(&job).and_then(|down| if n == 0 { Ok(()) } else { compare(k, &job, &down, &wants, &sums) });
+            if trace {
+                eprintln!("he_gpu: trial of {} ({n} items): {:.0} ms, {}", k.name, t.elapsed().as_secs_f64() * 1e3, if r.is_ok() { "passed" } else { "failed" });
+            }
+            match r {
+                Ok(()) => {
+                    probe::remember(&rec);
+                    lane.judge(k, Verdict::Good, "")
+                }
+                Err(e) => lane.judge(k, Verdict::Bad, &e),
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("he_gpu trial".into()).spawn(side) {
+            lane.judge(k, Verdict::Bad, &format!("no trial: {e}"));
+        }
+    }
+
+    /// The trial of the first `n` items of a call (0: the module is only compiled).
+    fn job(&self, req: &Arc<Req>, n: usize) -> Result<probe::Job, String> {
+        let k = req.k;
+        let n_bind = B_TAB + (k.n_tab + k.n_acc) as usize;
+        let mut binds: Vec<probe::Bind> = (0..n_bind).map(|_| probe::Bind { up: Vec::new(), words: 1, down: false }).collect();
+        let mut groups = 0;
+        if n > 0 {
+            let lens: Vec<_> = req.put_lens().collect();
+            let plens = (0..n).flat_map(|j| lens.iter().map(move |f| (j, f))).map(|(j, f)| f(req.perm[j] as usize) as u32).collect();
+            let mut mem = Heap::default();
+            let l = lay(&vec![Take { req: req.clone(), pos: 0..n, plens }], &mut mem)?;
+            groups = l.groups as u32;
+            for (i, up) in mem.0.into_iter().enumerate() {
+                binds[i].words = up.len().max(1);
+                binds[i].up = up;
+                binds[i].down = i == B_PUT || i >= B_TAB + k.n_tab as usize;
+            }
+            binds[B_OUT] = probe::Bind { up: Vec::new(), words: (n * k.out_words as usize).max(1), down: true };
+            binds[B_SCR].words = l.scr_words.max(1) as usize;
+        }
+        Ok(probe::Job { spirv: k.spirv.to_vec(), n: n as u32, groups, binds })
+    }
+
+    /// The results of slot `s`'s finished dispatch, some of its items compared with the CPU (`secs`: the chunk's time).
+    fn audit(&mut self, s: usize, batch: &Batch, n: usize, n_put: usize, secs: f64) -> Result<SlotMem, String> {
+        let first = &batch.first().ok_or("an empty batch")?.req;
+        let k = first.k;
         let host = &self.host[s];
-        let n_tab = k.n_tab as usize;
-        for (a, v) in batch[0].req.accs.iter().enumerate() {
-            // SAFETY: the submit is done; the buffer holds the accumulator's words
-            let sums = unsafe { words(host[B_TAB + n_tab + a].as_ref().unwrap(), v.len()) };
-            for (d, &x) in v.iter().zip(sums.iter()) {
-                if x != 0 {
-                    d.fetch_add(x, Relaxed);
+        let mem = SlotMem {
+            out: at(host, B_OUT)?.ptr as *const u32,
+            ow: k.out_words as usize,
+            items: at(host, B_ITEMS)?.ptr as *const u32,
+            rec: k.rec as usize,
+            put: at(host, B_PUT)?.ptr as *const u32,
+            n_put,
+        };
+        self.audits += 1;
+        let t0 = Instant::now();
+        let sums = audit::accs(first.accs.iter().map(|v| v.len()));
+        for (done, mut j) in audit::spread(n, self.audits.wrapping_mul(0x9e37_79b9_7f4a_7c15)).enumerate() {
+            if done >= 2 && t0.elapsed().as_secs_f64() > AUDIT_SHARE * secs {
+                break;
+            }
+            let g = mem.got(k, j);
+            let Some((t, pos)) = batch.iter().find_map(|t| {
+                let hit = (j < t.pos.len()).then_some((t, t.pos.start + j));
+                j = j.saturating_sub(t.pos.len());
+                hit
+            }) else {
+                continue;
+            };
+            let i = t.req.perm[pos] as usize;
+            if let Some(e) = audit::differ(k, &audit::want(k, t.req.raw, i, &sums), &g) {
+                return Err(format!("item {i} is {e}"));
+            }
+        }
+        Ok(mem)
+    }
+
+    /// An audited dispatch of slot `s`: accumulator sums into the caller's arrays, the results to the requests as pieces. The
+    /// slot is free again once the returned `Weak` is dead.
+    fn hand_back(&mut self, s: usize, mem: SlotMem, batch: Batch) -> Result<Weak<SlotMem>, (String, Batch)> {
+        if let Some(first) = batch.first().map(|b| b.req.clone()) {
+            let bufs: Result<Vec<&Buf>, String> = (0..first.accs.len()).map(|a| at(&self.host[s], B_TAB + first.k.n_tab as usize + a)).collect();
+            let bufs = match bufs {
+                Ok(b) => b,
+                Err(e) => return Err((e, batch)),
+            };
+            for (v, b) in first.accs.iter().zip(bufs) {
+                // SAFETY: the submit is done; the buffer holds the accumulator's words
+                for (d, &x) in v.iter().zip(unsafe { words(b, v.len()) }.iter()) {
+                    if x != 0 {
+                        d.fetch_add(x, Relaxed);
+                    }
                 }
             }
         }
-        let mem = Arc::new(SlotMem {
-            out: host[B_OUT].as_ref().unwrap().ptr as *const u32,
-            ow: k.out_words as usize,
-            items: host[B_ITEMS].as_ref().unwrap().ptr as *const u32,
-            rec: k.rec as usize,
-            put: host[B_PUT].as_ref().unwrap().ptr as *const u32,
-            n_put,
-        });
-        let mut at = 0;
+        let mem = Arc::new(mem);
+        let mut base = 0;
         for t in batch {
             let len = t.pos.len();
-            lock(&t.req.ready).push_back(Piece { next: t.pos.start, base: at, pos: t.pos, mem: mem.clone() });
+            lock(&t.req.ready).push_back(Piece { next: t.pos.start, base, pos: t.pos, mem: mem.clone() });
             t.req.flying.fetch_sub(1, AcqRel);
-            at += len;
+            base += len;
         }
-        debug_assert_eq!(at, n);
         let weak = Arc::downgrade(&mem);
         drop(mem);
         he_par::global().wake();
-        weak
+        Ok(weak)
     }
+}
+
+/// A trial's results against the CPU's: every item's, and the accumulators'.
+fn compare(k: &'static KernelDef, job: &probe::Job, down: &[Vec<u32>], wants: &[audit::Want], sums: &[Vec<std::sync::atomic::AtomicU32>]) -> Result<(), String> {
+    let [out, put, accs @ ..] = down else { return Err("results of its trial are missing".into()) };
+    let (ow, rec) = (k.out_words as usize, k.rec as usize);
+    for (j, w) in wants.iter().enumerate() {
+        let (Some(out), Some(rec)) = (out.get(j * ow..(j + 1) * ow), job.binds[B_ITEMS].up.get(j * rec..(j + 1) * rec)) else {
+            return Err("results of its trial are missing".into());
+        };
+        if let Some(e) = audit::differ(k, w, &Got { k, out, rec, put }) {
+            return Err(format!("item {j} of its trial is {e}"));
+        }
+    }
+    let same = accs.len() == sums.len() && accs.iter().zip(sums).all(|(d, c)| c.iter().zip(d).all(|(c, d)| c.load(Relaxed) == *d));
+    if same { Ok(()) } else { Err("other sums in its trial".into()) }
 }

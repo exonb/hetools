@@ -111,15 +111,107 @@ Per kernel the lane keeps smoothed rates (cost per second): the device's whole c
 per thread). They size chunks only; there is no routing decision to get wrong. A device that fails (or times out, 60 s)
 is dropped: its pending items go back to the pool, later calls run on the pool.
 
-64-bit types are for correctness, not speed: consumer GPUs run f64 at 1/16 - 1/64 of f32 (an RTX 3060's f64 roughly
-matches a 24-thread CPU), integrated GPUs often have no f64 at all, i64 / u64 arithmetic is emulated in 32-bit pairs.
-Hot kernels are written in i32 / u32 / f32; where f32 is short, log-space sums, compensated sums or an exact final
-accumulation on the CPU keep the precision.
+## Failing safely
+
+A GPU may make a call faster, never make it fail or change its results unnoticed. Everything below ends the same way: the
+items go back to the pool, which would have computed them anyway.
+
+| what goes wrong | who notices | what is dropped |
+|---|---|---|
+| no loader, no device, too little free memory | opening | the device |
+| a Vulkan call fails, an allocation fails, a submit takes 60 s | the lane | the device |
+| the driver crashes on a kernel, or hangs, or computes it wrong | its trial in a child process | the kernel |
+| results drift from the CPU's later on | the audit of each chunk | the kernel |
+
+"Dropped" is for the life of the process; nothing is retried. The lane returns errors instead of panicking (binaries are
+built with `panic = "abort"`, where a panic cannot be caught).
+
+### The trial of a kernel (probe.rs)
+
+A driver may crash inside vkCreateComputePipelines, which nothing in the process can catch. So a kernel is first compiled
+and run in a child: the lane lays out the first items of the first call that brings it (at most TRY_ITEMS, 20 ms of CPU
+time), computes them on the CPU, and a side thread sends module and buffers through a pipe to a child, which runs them and
+sends the results back. A crash, a hang, an error or a different result: the kernel stays on the pool. Meanwhile the pool
+does the work as always; other kernels are not held up.
+
+The child is the running executable itself. A constructor (`.CRT$XCU` / `.init_array`) of this crate looks for
+`HE_GPU_PROBE` before `main` and, when it is set, serves the trial and exits: programs need no line in their `main`. It is
+spawned only if the constructor ran in this process and this code is part of the executable (not of a shared library
+loaded by another program, whose executable would not know the variable): otherwise kernels stay on the pool. The child ends
+when its parent does (its stdin closes), at the latest after 30 s, and never by the driver's exit handlers.
+
+Tables above TRY_TABLES bytes are not sent: such a kernel is only compiled in the child, its results are left to the audit.
+
+A passed trial is remembered in a file per (device, driver version, pipeline cache UUID, module hash), under the user's
+cache directory (`HE_GPU_CACHE` = a directory, or off). The file counts only if its content is exactly what would be
+written now, so a missing, damaged or half-written one is no file at all; writers need no lock, since all write the same
+bytes. Failures are not remembered (the next process tries again), and a kernel that fails its audit loses its file.
+
+### The audit of a chunk
+
+Before a chunk is handed to the pool the lane recomputes up to AUDIT_ITEMS of its items, spread over the chunk, on the CPU
+from the same source (`__item`, also for a kernel with `cpu = ..`), at least 2, and stops after 1% of the chunk's time. One
+that differs drops the kernel and the whole chunk is done by the pool (accumulators are added only after the audit).
+
+- `math = exact`: the same bits (NaN payloads aside).
+- `math = fast`: |device - CPU| <= tol * max(1, |CPU|); integers the same. `tol = 1e-9` in the attribute, or one per `Out` /
+  `Put` in parameter order, `tol = [1e-9, 1e-6]` (`f64::INFINITY`: not compared); the default is 1e-9 for f64, 1e-5 for
+  f32. Pairs of f32 are good to 1e-12, plain f32 to 1e-7: a tolerance between the two tells a driver that reassociates.
+  Outputs that lose digits by cancellation, or sit at a flat optimum, need their own.
+- A kernel calling `fast_exp fast_ln fast_powf` or float `%` is not bit-exact and gives a `tol` as well.
+- Not seen by the audit: the sums of an `Acc` (the trial compares them), and errors in a few items only.
+
+### Several processes on one card
+
+There is no lock, lock file or shared state between processes. Scheduled jobs are told who may use the card
+(`HE_GPU=off` for the others). For the rest, opening asks the driver how much device memory is free (VK_EXT_memory_budget;
+without it half the heap is taken to be in use) and needs OPEN_FREE; an allocation of 16 MB or more asks again. Too little
+means no device. An integrated GPU may report only a small carve-out as its own memory: there every heap counts, and a buffer
+that does not fit the first goes to the next (shared system memory); a discrete GPU never spills. Processes that all saw enough and then run out get the allocation error, and go on with the pool.
+
+64-bit types in an exact kernel are for correctness, not speed: consumer GPUs run f64 at 1/16 - 1/64 of f32, integrated
+GPUs often have no f64 at all, i64 / u64 arithmetic is emulated in 32-bit pairs. Hot kernels are written in i32 / u32 / f32,
+or keep their f64 and ask for `math = fast`.
+
+## `math = fast`: f64 as pairs of f32
+
+`#[he_gpu::kernel(math = fast)]` is a second, opt-in contract for one kernel; the default (`math = exact`) is unchanged.
+
+- The CPU target runs the kernel as written, in native f64.
+- On the device every f64 is a pair of f32, `hi + lo` with `|lo| <= ulp(hi) / 2` (double-word arithmetic: Dekker 1971; the
+  accurate sum and the product of Joldes, Muller, Popescu, ACM TOMS 2017, relative error 3u^2 and about 5u^2, u = 2^-24;
+  the same construction as NVIDIA's fp32mp2). `/` and `sqrt` take the device's own f32 instruction as the first guess and
+  correct it with exact residuals; f32 `/` and `sqrt` of such a kernel are the device's own too (2.5 ulp). The module
+  needs neither f64 nor i64, so it also runs on GPUs without them.
+- Buffers keep f64 bits (the host side is the same as an exact kernel's): a value is unpacked where it is read from a
+  `Col`, uniform, `Rag`, `Tab` or `Put` and packed where it is written to an `Out` or `Put`, with u32 operations. Scratch
+  holds pairs.
+- `exp ln ln_1p powf powi ln_gamma digamma trigamma` have pair versions: exp reduces by ln 2, then by 16, a short series
+  (pairs for the leading terms, f32 for the tail) and four squarings of expm1; ln is one Newton step on the f32 ln through
+  that expm1, so it keeps its relative accuracy near 1; the gamma functions use the recurrence to z >= 12 (digamma /
+  trigamma as one fraction, a single division) and the asymptotic series.
+- It is a pass over the checked kernel (he_gpu_macro/src/pair.rs): types, operators, casts and calls are rewritten to the
+  prelude's `__p_*`, then the ordinary SPIR-V generation runs. The error-free transformations need every f32 operation
+  rounded to nearest, in the order written; they carry NoContraction like every float operation here. A driver that
+  reassociated them would leave f32 accuracy with no other sign: the trial and the audit of every chunk compare with the
+  CPU (above), and `examples/fast.rs` measures the error on a device.
+
+What it gives and does not: 44 - 46 significant bits instead of 53, and the exponent range of f32. Values beyond about
+1e+-38 overflow / flush to zero (full accuracy between about 1e-30 and 1e34), so likelihoods and p-values are kept as
+logarithms. Not the same bits as the CPU; not for `%` on f64.
+
+Measured, RTX 3060 against the CPU's f64 (examples/fast.rs): `+ - * / sqrt` 1e-14 relative; exp 5e-13, ln 3e-14, ln_1p
+2e-13, ln_gamma 7e-13, digamma 1e-13, trigamma 5e-14 (relative to max(1, |value|)). A negative binomial likelihood ratio
+over 1,000,000 genes x 40 samples, the log likelihoods (about 1e6) summed and subtracted as written: |dD| < 1e-8,
+|dz| < 3e-5 and p within 2e-5 relative, where the same code in f32 is off by 0.3 in z. Device time 0.24 s against 1.65 s
+for the device's native f64 (7 times) and 0.17 s for f32; wall time 0.28 s against 0.67 s (native f64) and 0.43 s (18
+CPU threads), packing included.
 
 ## Environment
 
 `HE_GPU` = off | igpu | dgpu | (part of a device name) | list; `HE_GPU_TRACE` prints every dispatch; `HE_GPU_DUMP=dir` writes
-each kernel's SPIR-V there (check with `spirv-val --target-env vulkan1.1`). `he_gpu::pool_only(true)` runs every kernel on
+each kernel's SPIR-V there (check with `spirv-val --target-env vulkan1.1`); `HE_GPU_CACHE` = dir | off, the passed
+trials. `he_gpu::tally()` counts the items each target did. `he_gpu::pool_only(true)` runs every kernel on
 the pool (to compare the targets: `examples/lang.rs`, `examples/swcheck.rs`).
 
 ## Status
@@ -130,6 +222,7 @@ the pool (to compare the targets: `examples/lang.rs`, `examples/swcheck.rs`).
 - `examples/lang.rs` runs the rest of the subset on both targets (helpers, loops, break / continue / return, if expressions,
   short-circuit logic, several outputs, columns, tables, resident tables, scratch, u16 rags, accumulators, i64 / u64 / f64,
   the prelude): identical on both targets. Every generated module passes `spirv-val`.
+- `examples/harden.rs`: broken and wrong modules, a kernel that goes wrong after its trial, many processes at once.
 - hesjc_cells: exact kNN (`Put` outputs, resident coordinates): 100,000 cells x 30 dims, k 15, RTX 3060 2.4 s against
   11.4 s on 18 threads, neighbours and distances identical. UMAP epochs (f32, software division): the same layout bits on
   both; at 100,000 cells 7 ms of device time per epoch against 14 ms on 18 threads, but packing and uploads add as much

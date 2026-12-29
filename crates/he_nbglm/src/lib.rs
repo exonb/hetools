@@ -16,6 +16,7 @@ mod disp;
 mod nb;
 pub use nb::CountGrid;
 mod norm;
+mod peak;
 mod results;
 mod util;
 

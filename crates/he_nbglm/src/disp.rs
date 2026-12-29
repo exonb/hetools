@@ -1,7 +1,8 @@
 //! Dispersion estimation (Love et al. 2014, "Methods: dispersion"): gene-wise estimates, a mean–dispersion trend, the width of the
 //! log-normal prior around the trend, and the shrunken (maximum a posteriori) estimates.
 
-use crate::nb::{refine, Grid, Profile, GRID};
+use crate::nb::{refine, CountGrid, Grid, Profile, GRID};
+use crate::peak::{peaks_with, COEFS, ROWS};
 use crate::util::{par_map, trigamma, Rng};
 use crate::{MIN_DISP, MIN_MU};
 
@@ -23,10 +24,16 @@ pub type Shape = [f32; GRID];
 /// counts' part of the row (`Grid::counts_part`).
 pub fn estimate(g: &Grid, cp: &[f64; GRID], y: &[f64], mu: &[f64], x: &[f64], p: usize) -> (f64, Shape) {
     let mut l = Profile::new(y, mu, x, p);
+    let (shape, best) = shape(g, cp, &mut l);
+    let a = refine(|a| l.at(a), best, g.step, g.lo, g.hi);
+    (a.clamp(g.lo, g.hi).exp(), shape)
+}
+
+/// The likelihood over the grid less its maximum, and the best point (ln alpha, value).
+fn shape(g: &Grid, cp: &[f64; GRID], l: &mut Profile) -> (Shape, (f64, f64)) {
     let v: [f64; GRID] = std::array::from_fn(|k| cp[k] + l.rest(&g.pts[k]));
     let best = g.best(v.iter().copied());
-    let a = refine(|a| l.at(a), best, g.step, g.lo, g.hi);
-    (a.clamp(g.lo, g.hi).exp(), v.map(|v| (v - best.1) as f32))
+    (v.map(|v| (v - best.1) as f32), best)
 }
 
 /// `estimate` under a normal prior (mean, variance) on the log dispersion, from the shape of the row's likelihood.
@@ -37,6 +44,82 @@ pub fn shrink(g: &Grid, shape: &Shape, y: &[f64], mu: &[f64], x: &[f64], p: usiz
     let x0 = g.best(g.pts.iter().zip(shape).map(|(t, &s)| s as f64 + pr(t.a))).0;
     let f0 = f(x0);
     refine(f, (x0, f0), g.step, g.lo, g.hi).clamp(g.lo, g.hi).exp()
+}
+
+/// The rows of one fit whose dispersions are searched: `mu` n x m row by row, `nz` rows with any count, `x` m x p column-major.
+#[derive(Clone, Copy)]
+pub struct Search<'a> {
+    pub table: &'a CountGrid,
+    pub nz: &'a [bool],
+    pub mu: &'a [f64],
+    pub x: &'a [f64],
+    pub p: usize,
+}
+
+/// The likelihood shapes of the blocks of `ROWS` rows the pool searched (the device keeps none).
+pub type Shapes = Vec<Option<Box<[Shape]>>>;
+
+impl Search<'_> {
+    /// Every block of rows either by `cpu(rows)` on the pool or by the device (`peak::peaks`), which brings `none()` along.
+    fn run<T: Send>(&self, prior: &[f64], threads: usize, cpu: impl Fn(std::ops::Range<usize>) -> ([f64; ROWS], T) + Sync, none: impl Fn() -> T + Sync) -> Vec<([f64; ROWS], T)> {
+        let (t, g) = (self.table, &self.table.grid);
+        let nb = t.n.div_ceil(ROWS);
+        let cpu = |b: usize| cpu(b * ROWS..((b + 1) * ROWS).min(t.n));
+        if threads <= 1 || self.p > COEFS {
+            return par_map(threads, nb, cpu);
+        }
+        let first: Vec<u32> = (0..nb).map(|b| (b * ROWS) as u32).collect();
+        let mu: Vec<&[f64]> = self.mu.chunks(ROWS * t.m).collect();
+        let prior: Vec<&[f64]> = (0..nb).map(|b| prior.get(2 * b * ROWS..(2 * (b + 1) * ROWS).min(prior.len())).unwrap_or(&[])).collect();
+        let x = vec![self.x; nb];
+        let fin = |_: usize, a: [f64; ROWS]| (a.map(|a| a.clamp(g.lo, g.hi).exp()), none());
+        peaks_with(&first, &mu, &prior, &x, &t.counts, &t.rows, t.n as u32, t.m as u32, self.p as u32, g.lo, g.step, cpu, fin)
+    }
+
+    fn row(&self, i: usize) -> (Vec<f64>, &[f64]) {
+        let (n, m) = (self.table.n, self.table.m);
+        ((0..m).map(|j| self.table.counts[i + n * j]).collect(), &self.mu[i * m..(i + 1) * m])
+    }
+
+    fn gather<T>(&self, v: Vec<([f64; ROWS], T)>) -> (Vec<f64>, Vec<T>) {
+        let mut out = Vec::with_capacity(v.len() * ROWS);
+        let rest = v.into_iter().map(|(a, t)| (out.extend(a), t).1).collect();
+        out.truncate(self.table.n);
+        out.iter_mut().zip(self.nz).filter(|(_, &z)| !z).for_each(|(v, _)| *v = f64::NAN);
+        (out, rest)
+    }
+
+    /// `estimate` of every row (NaN without counts).
+    pub fn estimate(&self, threads: usize) -> (Vec<f64>, Shapes) {
+        let (g, t) = (&self.table.grid, self.table);
+        let cpu = |r: std::ops::Range<usize>| {
+            let mut est = [f64::NAN; ROWS];
+            let mut shape = vec![[0.0; GRID]; r.len()].into_boxed_slice();
+            for (k, i) in r.enumerate().filter(|x| self.nz[x.1]) {
+                let (y, mu) = self.row(i);
+                (est[k], shape[k]) = estimate(g, t.row(i), &y, mu, self.x, self.p);
+            }
+            (est, Some(shape))
+        };
+        self.gather(self.run(&[], threads, cpu, || None))
+    }
+
+    /// `shrink` of every row (NaN without counts). `prior`: mean and variance, row by row.
+    pub fn shrink(&self, shapes: &Shapes, prior: &[f64], threads: usize) -> Vec<f64> {
+        let (g, t) = (&self.table.grid, self.table);
+        let cpu = |r: std::ops::Range<usize>| {
+            let mut map = [f64::NAN; ROWS];
+            let known = shapes[r.start / ROWS].as_ref();
+            for (k, i) in r.enumerate().filter(|x| self.nz[x.1]) {
+                let (y, mu) = self.row(i);
+                let own = || shape(g, t.row(i), &mut Profile::new(&y, mu, self.x, self.p)).0;
+                let s = known.map_or_else(own, |v| v[k]);
+                map[k] = shrink(g, &s, &y, mu, self.x, self.p, (prior[2 * i], prior[2 * i + 1]));
+            }
+            (map, ())
+        };
+        self.gather(self.run(prior, threads, cpu, || ())).0
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
