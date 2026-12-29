@@ -503,6 +503,36 @@ type Batch = Vec<Take>;
 
 static LANE: OnceLock<Option<&'static Lane>> = OnceLock::new();
 
+/// The process is ending: the lane finishes its submits and makes no more Vulkan calls; and whether it has done so.
+static STOP: AtomicBool = AtomicBool::new(false);
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Exit handler, registered once the driver is loaded, so it runs before the driver's own: a Vulkan call of the lane (freeing
+/// a table, a late submit) beside the driver's teardown is a crash after all the work is done. (On Windows the lane's thread is
+/// ended before the driver's teardown.)
+#[cfg(unix)]
+extern "C" fn stop_lane() {
+    STOP.store(true, Release);
+    if let Some(Some(l)) = LANE.get() {
+        l.cv.notify_all();
+    }
+    let t = Instant::now();
+    while !STOPPED.load(Acquire) && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(unix)]
+fn stop_at_exit() {
+    unsafe extern "C" {
+        fn atexit(f: extern "C" fn()) -> i32;
+    }
+    // SAFETY: the C library's own function, given a handler that does not unwind
+    unsafe { atexit(stop_lane) };
+}
+#[cfg(not(unix))]
+fn stop_at_exit() {}
+
 /// The lane, started at the first use: `HE_GPU` = off / 0 / cpu keeps every kernel on the pool (dev::pick for the rest). It
 /// opens the device on its own thread; until then calls run on the pool.
 fn lane() -> Option<&'static Lane> {
@@ -524,8 +554,10 @@ fn lane() -> Option<&'static Lane> {
                 let kind = if ctx.gpu.integrated { "integrated" } else { "discrete" };
                 let _ = lane.name.set(format!("{} ({kind})", ctx.gpu.name));
                 let _ = lane.caps.set((ctx.gpu.int64, ctx.gpu.float64));
+                stop_at_exit();
                 lane.state.store(UP, Release);
                 serve(lane, ctx);
+                STOPPED.store(true, Release);
             }
             Err(e) => {
                 if want.eq_ignore_ascii_case("list") {
@@ -577,6 +609,10 @@ fn serve(lane: &'static Lane, mut ctx: Ctx) {
     let mut fly: Vec<Option<(Flight, Instant)>> = (0..SLOTS).map(|_| None).collect();
     let mut held: Vec<Weak<SlotMem>> = (0..SLOTS).map(|_| Weak::new()).collect();
     loop {
+        let stop = STOP.load(Acquire);
+        if stop && fly.iter().all(|f| f.is_none()) {
+            return;
+        }
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
             // finished submits: results to their requests
             for s in 0..SLOTS {
@@ -606,9 +642,11 @@ fn serve(lane: &'static Lane, mut ctx: Ctx) {
                 }
             }
             let up: Vec<u64> = fly.iter().filter_map(|f| if let Some((Flight::Up { id, .. }, _)) = f { Some(*id) } else { None }).collect();
-            ctx.drop_gone(&up);
+            if !stop {
+                ctx.drop_gone(&up);
+            }
             // a free slot: the next chunk, else the next piece of an upload
-            if let Some(s) = (0..SLOTS).find(|&s| fly[s].is_none() && held[s].strong_count() == 0) {
+            if let Some(s) = (0..SLOTS).find(|&s| !stop && fly[s].is_none() && held[s].strong_count() == 0) {
                 let batch = lane.take(&ctx.ready, ctx.scr_words);
                 if !batch.is_empty() {
                     let t0 = Instant::now();
