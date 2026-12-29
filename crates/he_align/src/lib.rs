@@ -107,9 +107,29 @@ pub fn revcomp(s: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+pub mod striped;
+
 /// Smith-Waterman score only, linear memory. Returns (score, q_end, t_end),
-/// ends exclusive. Ties keep the first cell in row-major order.
+/// ends exclusive. Ties keep the first cell in row-major order. Striped (SIMD) when the scores fit in i16.
 pub fn sw_end(q: &[u8], t: &[u8], sc: &Sc) -> (i32, usize, usize) {
+    if striped::fits(q, t, sc) {
+        striped::sw_end(q, t, sc)
+    } else {
+        sw_end_scalar(q, t, sc)
+    }
+}
+
+/// The best Smith-Waterman score (`sw_end(..).0`, without locating the cell: one striped pass).
+pub fn sw_score(q: &[u8], t: &[u8], sc: &Sc) -> i32 {
+    if striped::fits(q, t, sc) {
+        striped::sw_score(q, t, sc)
+    } else {
+        sw_end_scalar(q, t, sc).0
+    }
+}
+
+/// `sw_end` cell by cell (the reference of the striped kernel; long scores).
+pub fn sw_end_scalar(q: &[u8], t: &[u8], sc: &Sc) -> (i32, usize, usize) {
     let n = t.len();
     let mut h = vec![0i32; n + 1];
     let mut f = vec![NEG; n + 1];
@@ -126,6 +146,34 @@ pub fn sw_end(q: &[u8], t: &[u8], sc: &Sc) -> (i32, usize, usize) {
             let fj = (f[j] - ge).max(hup - go - ge);
             f[j] = fj;
             let hv = (diag + sc.s(qi, t[j - 1])).max(e).max(fj).max(0);
+            diag = hup;
+            h[j] = hv;
+            hleft = hv;
+            if hv > best.0 {
+                best = (hv, i, j);
+            }
+        }
+    }
+    best
+}
+
+/// `sw_end_scalar` with a substitution matrix: residues are codes < 32, `m[a][b]` the score of a against b (proteins).
+pub fn sw_end_mat(q: &[u8], t: &[u8], m: &[[i32; 32]; 32], go: i32, ge: i32) -> (i32, usize, usize) {
+    let n = t.len();
+    let mut h = vec![0i32; n + 1];
+    let mut f = vec![NEG; n + 1];
+    let mut best = (0, 0, 0);
+    for i in 1..=q.len() {
+        let row = &m[q[i - 1] as usize & 31];
+        let mut diag = 0i32;
+        let mut e = NEG;
+        let mut hleft = 0i32;
+        for j in 1..=n {
+            e = (e - ge).max(hleft - go - ge);
+            let hup = h[j];
+            let fj = (f[j] - ge).max(hup - go - ge);
+            f[j] = fj;
+            let hv = (diag + row[t[j - 1] as usize & 31]).max(e).max(fj).max(0);
             diag = hup;
             h[j] = hv;
             hleft = hv;
@@ -336,6 +384,42 @@ mod tests {
         assert_eq!(cigar_string(&ops), "3D");
         let (_, ops) = nw(b"ACG", b"", &sc, 2);
         assert_eq!(cigar_string(&ops), "3I");
+    }
+
+    #[test]
+    fn striped_matches_scalar() {
+        let mut x: u64 = 0x9E3779B97F4A7C15;
+        let mut rnd = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    b"ACGTN"[(x % 41 % 5) as usize]
+                })
+                .collect()
+        };
+        for sc in [Sc::default(), Sc { mat: 1, mis: -1, go: 2, ge: 1 }] {
+            for (m, n) in [(1, 40), (7, 33), (50, 500), (120, 1000), (300, 3001), (64, 17)] {
+                for rep in 0..6 {
+                    let q = rnd(m);
+                    let mut t = rnd(n);
+                    if rep % 2 == 0 && n > m + 10 {
+                        // a mutated copy of q inside t: real alignments with gaps
+                        let at = n / 3;
+                        for (i, &c) in q.iter().enumerate() {
+                            if i % 11 != 5 {
+                                t[at + i - i / 13] = c;
+                            }
+                        }
+                    }
+                    if striped::fits(&q, &t, &sc) {
+                        assert_eq!(striped::sw_end(&q, &t, &sc), sw_end_scalar(&q, &t, &sc), "m {m} n {n} rep {rep}");
+                        assert_eq!(striped::sw_score(&q, &t, &sc), sw_end_scalar(&q, &t, &sc).0);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

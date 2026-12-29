@@ -1,0 +1,17 @@
+[package]
+name = "he_gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Kernels written once (#[he_gpu::kernel], a Rust subset) run on a GPU through Vulkan compute loaded at run time (no crate, no SDK, no shader compiler) or on the he_par pool; batched Smith-Waterman"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_par.workspace = true
+he_align.workspace = true
+he_gpu_macro.workspace = true
+
+[dev-dependencies]
+he_math.workspace = true

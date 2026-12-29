@@ -1,0 +1,12 @@
+[package]
+name = "he_gpu_macro"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "#[he_gpu::kernel]: a Rust-subset function compiled to SPIR-V (GPU) and to a plain Rust function (CPU) from one parse; plain TokenStream parsing, no syn / quote"
+
+[lints]
+workspace = true
+
+[lib]
+proc-macro = true

@@ -138,6 +138,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "he_gpu"
+version = "0.1.0"
+dependencies = [
+ "he_align",
+ "he_gpu_macro",
+ "he_math",
+ "he_par",
+]
+
+[[package]]
+name = "he_gpu_macro"
+version = "0.1.0"
+
+[[package]]
 name = "he_gtf"
 version = "0.1.0"
 dependencies = [
