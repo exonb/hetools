@@ -13,7 +13,7 @@
 //!   name    str
 //! ```
 //!
-//! Types: u8 u32 u64 i32 i64 f32 f64 bool str bytes, `T[dim]`, `list(T)`.
+//! Types: u8 u16 u32 u64 i32 i64 f32 f64 bool str bytes, `T[dim]`, `list(T)`.
 //! Physical columns: `<table>.<field>` (plus `<table>.<field>.off` for str,
 //! bytes and lists); per block `.schema` (this text), `.rows` (rows of each
 //! table, in order) and `.dims` (each dimension, in order of first use).
@@ -23,6 +23,7 @@ use std::fmt::Write as _;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Base {
     U8,
+    U16,
     U32,
     U64,
     I32,
@@ -36,6 +37,7 @@ impl Base {
     fn of(s: &str) -> Option<Base> {
         Some(match s {
             "u8" => Base::U8,
+            "u16" => Base::U16,
             "u32" => Base::U32,
             "u64" => Base::U64,
             "i32" => Base::I32,
@@ -50,6 +52,7 @@ impl Base {
     pub fn rust(self) -> &'static str {
         match self {
             Base::U8 | Base::Bool => "u8",
+            Base::U16 => "u16",
             Base::U32 => "u32",
             Base::U64 => "u64",
             Base::I32 => "i32",
@@ -63,6 +66,7 @@ impl Base {
     pub fn col_ty(self) -> &'static str {
         match self {
             Base::U8 | Base::Bool => "U8",
+            Base::U16 => "U16",
             Base::U32 => "U32",
             Base::U64 => "U64",
             Base::I32 => "I32",
@@ -75,6 +79,7 @@ impl Base {
     pub fn width(self) -> usize {
         match self {
             Base::U8 | Base::Bool => 1,
+            Base::U16 => 2,
             Base::U32 | Base::I32 | Base::F32 => 4,
             Base::U64 | Base::I64 | Base::F64 => 8,
         }

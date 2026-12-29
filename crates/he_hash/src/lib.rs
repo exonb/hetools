@@ -6,6 +6,8 @@
 pub mod md5;
 pub mod pool;
 pub use md5::{md5_hex, Md5};
+pub mod sha256;
+pub use sha256::{hmac_sha256, pbkdf2_sha256, sha256, Sha256};
 pub use pool::{Interner, StrCol};
 #[cfg(feature = "par")]
 pub mod shard;

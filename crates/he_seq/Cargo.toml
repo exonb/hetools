@@ -1,0 +1,12 @@
+[package]
+name = "he_seq"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Nucleotide sequence: FASTA records over the bytes of a whole file (found in parallel), 2-bit packing in either bit order with N and soft-mask runs"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_par = { workspace = true }

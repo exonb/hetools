@@ -15,6 +15,8 @@ pub struct Rules {
 /// A request: the path and its query, decoded; the range asked for; the body of a POST.
 #[derive(Clone, Debug, Default)]
 pub struct Request {
+    /// a POST (else GET or HEAD): a server whose POSTs change things refuses them as GETs
+    pub post: bool,
     pub path: String,
     pub query: BTreeMap<String, String>,
     pub range: Option<(u64, Option<u64>)>,

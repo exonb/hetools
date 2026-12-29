@@ -46,6 +46,7 @@ pub enum ColTy {
     F32 = 6,
     F64 = 7,
     Bytes = 8,
+    U16 = 9,
 }
 
 impl ColTy {
@@ -59,6 +60,7 @@ impl ColTy {
             6 => ColTy::F32,
             7 => ColTy::F64,
             8 => ColTy::Bytes,
+            9 => ColTy::U16,
             _ => return None,
         })
     }
@@ -66,6 +68,7 @@ impl ColTy {
     pub fn width(self) -> u64 {
         match self {
             ColTy::U8 | ColTy::Bytes => 1,
+            ColTy::U16 => 2,
             ColTy::U32 | ColTy::I32 | ColTy::F32 => 4,
             ColTy::U64 | ColTy::I64 | ColTy::F64 => 8,
         }
@@ -383,6 +386,7 @@ macro_rules! elems {
 
 elems! {
     u8 => U8 | Bytes;
+    u16 => U16;
     u32 => U32;
     u64 => U64;
     i32 => I32;

@@ -137,6 +137,7 @@ pub(crate) const AWAKE: u8 = 0;
 pub(crate) const IDLE: u8 = 1;
 pub(crate) const HELPING: u8 = 2;
 
+#[cfg(not(target_arch = "wasm32"))]
 fn worker(p: Pool, me: usize) {
     WORKER.with(|x| x.set((p.id(), me)));
     let _ = p.0.slots[me].thread.set(std::thread::current());

@@ -58,6 +58,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "he_align"
+version = "0.1.0"
+
+[[package]]
 name = "he_bin"
 version = "0.1.0"
 dependencies = [
@@ -130,6 +134,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "he_gtf"
+version = "0.1.0"
+dependencies = [
+ "he_par",
+]
+
+[[package]]
 name = "he_h5"
 version = "0.1.0"
 dependencies = [
@@ -159,6 +170,10 @@ dependencies = [
  "he_block",
  "he_rec",
 ]
+
+[[package]]
+name = "he_iv"
+version = "0.1.0"
 
 [[package]]
 name = "he_math"
@@ -197,6 +212,13 @@ name = "he_par"
 version = "0.1.0"
 
 [[package]]
+name = "he_pg"
+version = "0.1.0"
+dependencies = [
+ "he_hash",
+]
+
+[[package]]
 name = "he_qc"
 version = "0.1.0"
 
@@ -216,6 +238,13 @@ version = "0.1.0"
 [[package]]
 name = "he_schema"
 version = "0.1.0"
+
+[[package]]
+name = "he_seq"
+version = "0.1.0"
+dependencies = [
+ "he_par",
+]
 
 [[package]]
 name = "he_sra"
@@ -267,6 +296,7 @@ name = "he_zip"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "he_block",
  "he_par",
  "zlib-rs",
 ]

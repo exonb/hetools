@@ -37,7 +37,12 @@ he_block = { path = "crates/he_block" }
 he_schema = { path = "crates/he_schema" }
 he_flow = { path = "crates/he_flow" }
 he_zip = { path = "crates/he_zip" }
+he_align = { path = "crates/he_align" }
+he_iv = { path = "crates/he_iv" }
+he_gtf = { path = "crates/he_gtf" }
+he_seq = { path = "crates/he_seq" }
 he_http = { path = "crates/he_http" }
+he_pg = { path = "crates/he_pg" }
 he_rec = { path = "crates/he_rec" }
 he_rec_derive = { path = "crates/he_rec_derive" }
 

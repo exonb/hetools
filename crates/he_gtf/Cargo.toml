@@ -1,0 +1,12 @@
+[package]
+name = "he_gtf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GTF lines as borrowed records (zero copy, parsed in parallel pieces, file order kept) and attribute reading"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_par = { workspace = true }

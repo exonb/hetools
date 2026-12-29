@@ -5,8 +5,8 @@
 //! ORIGINAL_QUALITY / QUALITY (phred), cut into reads by READ_LEN and kept by READ_TYPE (biological), as
 //! `fasterq-dump --split-files`: a paired run gives mate 1 and mate 2, named `ACC.SPOT`, quality as phred+33.
 //! Spot descriptors (READ_LEN / READ_TYPE) must be static (table metadata), as in current Illumina loads;
-//! physical descriptors (izip), SRA Lite (no quality), log-odds quality and aligned runs (cSRA) are refused
-//! with a message.
+//! physical descriptors (izip), SRA Lite (no quality) and aligned runs (cSRA) are refused with a message.
+//! Log-odds qualities (early Illumina loads) are turned into phred.
 //!
 //! Columns are indexed at open; blobs are decoded on demand and independently, so ranges of spots decode in
 //! parallel ([`Run::ranges`], [`Run::decode`]).
@@ -28,6 +28,8 @@ pub struct Run {
     read: Column,
     alt: Option<Column>,
     qual: Option<Column>,
+    /// stored quality byte -> phred+33
+    phred: [u8; 256],
     /// biological reads: (start, length) inside the spot
     reads: Vec<(usize, usize)>,
     spot_len: usize,
@@ -45,6 +47,16 @@ pub struct Spots {
 
 /// 4na code -> base
 const BASES: &[u8; 16] = b".ACMGRSVTWYHKDBN";
+
+/// Stored quality byte -> phred+33. Log-odds values (signed) become round(10 log10(10^(q/10) + 1)); below -5: no call, 0;
+/// at most 40, as NCBI's library.
+fn phred_table(log_odds: bool) -> [u8; 256] {
+    std::array::from_fn(|x| match x as u8 as i8 {
+        q if log_odds && q < -5 => 33,
+        q if log_odds => (10.0 * (10f64.powf(q as f64 / 10.0) + 1.0).log10()).round().min(40.0) as u8 + 33,
+        _ => (x as u8).saturating_add(33),
+    })
+}
 
 impl Run {
     pub fn open(p: &Path) -> Result<Run> {
@@ -82,12 +94,13 @@ impl Run {
         let has = |c: &str| k.file(&format!("{}/idx1", colp(c))).is_some();
         let read = Column::open(&k, &colp("READ"))?;
         let alt = if has("ALTREAD") { Some(Column::open(&k, &colp("ALTREAD"))?) } else { None };
+        let mut log_odds = false;
         let qual = if has("ORIGINAL_QUALITY") {
             Some(Column::open(&k, &colp("ORIGINAL_QUALITY"))?)
         } else if has("QUALITY") {
             let md = meta::parse(&k.read_all(&format!("{}/md/cur", colp("QUALITY")))?)?;
             let ty = meta::find(&md, "schema").and_then(|n| n.attr("type")).unwrap_or(b"");
-            ensure!(!String::from_utf8_lossy(ty).contains("log_odds"), "{}: log-odds quality (not supported yet)", p.display());
+            log_odds = String::from_utf8_lossy(ty).contains("log_odds");
             Some(Column::open(&k, &colp("QUALITY"))?)
         } else {
             bail!("{}: no quality column (SRA Lite, not supported yet)", p.display());
@@ -95,7 +108,7 @@ impl Run {
         ensure!(alt.is_some() || !read.blobs.is_empty(), "{}: empty READ", p.display());
         let first = read.blobs.first().map_or(1, |b| b.start);
         let end = read.blobs.last().map_or(1, |b| b.start + b.span as i64);
-        Ok(Run { kar: k, acc, read, alt, qual, reads, spot_len: s, rna, first, end })
+        Ok(Run { kar: k, acc, read, alt, qual, phred: phred_table(log_odds), reads, spot_len: s, rna, first, end })
     }
     pub fn accession(&self) -> &str {
         &self.acc
@@ -176,7 +189,7 @@ impl Run {
                 if self.rna {
                     seq.iter_mut().filter(|b| **b == b'T').for_each(|b| *b = b'U');
                 }
-                let q: Vec<u8> = qd[qo + s..qo + s + rl].iter().map(|&x| x + 33).collect();
+                let q: Vec<u8> = qd[qo + s..qo + s + rl].iter().map(|&x| self.phred[x as usize]).collect();
                 out.mates[m].push((name.clone(), seq, q));
             }
         }

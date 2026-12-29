@@ -1,0 +1,11 @@
+[package]
+name = "he_align"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pairwise nucleotide alignment: Gotoh affine gaps (local, banded global), Karlin-Altschul statistics, dust, CIGAR (pure: wasm too)"
+
+[lints]
+workspace = true
+
+[dependencies]

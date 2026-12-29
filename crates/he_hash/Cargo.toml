@@ -3,7 +3,7 @@ name = "he_hash"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Fast fixed hash maps and sets (Fx-style hasher, no random seed: the same order on every build and platform, wasm included) and MD5 of streams"
+description = "Fast fixed hash maps and sets (Fx-style hasher, no random seed: the same order on every build and platform, wasm included) MD5 of streams, SHA-256 / HMAC / PBKDF2"
 
 [lints]
 workspace = true

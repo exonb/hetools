@@ -6,6 +6,7 @@
 //! - memory: [`gzip`] / [`gunzip`], [`bgzf`], [`zlib`] / [`unzlib`], [`deflate`] / [`inflate`] (raw), [`crc32`]
 //! - files and streams: [`open`] / [`reader`] read gzip (one member or many; a stream of complete members is complete, a BGZF
 //!   end-of-file marker is not required) or plain bytes, found by the content;
+//!   [`whole`] gives a whole file as one slice (plain: memory-mapped; gzip: inflated);
 //!   [`create`] writes gzip when the path ends in `.gz`, plain bytes otherwise; [`writer`] writes gzip into any sink.
 //!   Readers and writers are buffered: no `BufReader` / `BufWriter` around them.
 //!
@@ -25,7 +26,7 @@ mod write;
 
 pub use chunks::{chunks, chunks_to, chunks_with, Chunk, Chunks};
 pub use mem::{bgzf, bgzf_block, crc32, deflate, deflate_with, gunzip, gzip, gzip_with, inflate, unzlib, zlib, zlib_with, BGZF_BLOCK, BGZF_END};
-pub use read::{open, reader, Reader};
+pub use read::{open, reader, whole, Reader, Whole};
 pub use write::{create, create_with, writer, writer_with, Writer};
 
 /// Compression level. `Fastest` (deflate 1) for output written at the speed of its producer (an aligner's BAM), `Fast` for scratch

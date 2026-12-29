@@ -93,3 +93,39 @@ impl BufRead for Reader<'_> {
         self.0.consume(n)
     }
 }
+
+/// A whole file as one byte slice: plain files memory-mapped, gzip (told by the first bytes) inflated into memory.
+pub enum Whole {
+    Map(he_block::map::Map),
+    Buf(Vec<u8>),
+    Empty,
+}
+
+impl std::ops::Deref for Whole {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Whole::Map(m) => m,
+            Whole::Buf(v) => v,
+            Whole::Empty => &[],
+        }
+    }
+}
+
+/// The file `path` whole (see [`Whole`]); the mapping assumes the file is not changed while it is held.
+pub fn whole(path: impl AsRef<Path>) -> io::Result<Whole> {
+    let p = path.as_ref();
+    let mut f = File::open(p).map_err(|e| at(p, e))?;
+    let len = f.metadata().map_err(|e| at(p, e))?.len();
+    if len == 0 {
+        return Ok(Whole::Empty);
+    }
+    let mut head = [0u8; 2];
+    let n = f.read(&mut head).map_err(|e| at(p, e))?;
+    if n == 2 && head == [0x1f, 0x8b] {
+        let mut v = Vec::with_capacity((len as usize).saturating_mul(4));
+        open(p)?.read_to_end(&mut v).map_err(|e| at(p, e))?;
+        return Ok(Whole::Buf(v));
+    }
+    Ok(Whole::Map(he_block::map::Map::new(&f).map_err(|e| at(p, e))?))
+}

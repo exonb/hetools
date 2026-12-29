@@ -98,7 +98,7 @@ fn parse(first: &str, headers: &BTreeMap<String, &str>, rules: &Rules) -> std::r
         n => n.map_or(0, |n| n.unwrap_or(0)) as usize,
     };
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    Ok((Request { path: decode(path), query: pairs(query), range: headers.get("range").and_then(|r| range(r)), body: Vec::new() }, len))
+    Ok((Request { post: method == "POST", path: decode(path), query: pairs(query), range: headers.get("range").and_then(|r| range(r)), body: Vec::new() }, len))
 }
 
 /// `bytes=a-b` or `bytes=a-`: first byte, last byte
@@ -133,6 +133,7 @@ fn send(w: &mut TcpStream, a: &Answer, head_only: bool) -> Result<()> {
         206 => "Partial Content",
         400 => "Bad Request",
         404 => "Not Found",
+        403 => "Forbidden",
         405 => "Method Not Allowed",
         411 => "Length Required",
         413 => "Content Too Large",
