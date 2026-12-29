@@ -194,10 +194,12 @@ pub fn present() -> bool {
 }
 
 /// The GPU's name and kind, None when kernels run on the pool only (no device, `HE_GPU=off`, or the device failed). Waits for
-/// the device to open.
+/// the device to open, at most 10 s.
 pub fn device() -> Option<String> {
     let l = lane()?;
-    while l.state.load(Acquire) == OPENING {
+    // a broken driver may hang instead of failing: no name then, and the kernels run on the pool as they do meanwhile
+    let t = Instant::now();
+    while l.state.load(Acquire) == OPENING && t.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(1));
     }
     (l.state.load(Acquire) == UP).then(|| l.name.get().cloned()).flatten()
