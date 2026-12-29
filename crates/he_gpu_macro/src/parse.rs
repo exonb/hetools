@@ -571,8 +571,52 @@ pub fn kernel(t: &[T], end: Span) -> Res<Kernel> {
     while q.is_id("fn") {
         fns.push(helper(&mut q)?);
     }
-    let body = block(&b[q.i..], bsp)?;
+    let mut body = block(&b[q.i..], bsp)?;
+    let mut params = params;
+    // `give_back()`: the item ends and goes to the CPU, through a hidden output word
+    if give_back(&mut body) {
+        params.push(Param { name: BACK.into(), kind: PK::Out, ty: Ty::U32, sp });
+    }
     Ok(Kernel { name, vis: vis_ts, params, body, fns, locals: Vec::new(), sp })
+}
+
+/// the hidden output of a kernel that gives back
+pub const BACK: &str = "__back";
+
+fn is_give_back(x: &Expr) -> bool {
+    matches!(&x.k, EK::Call(n, a) if n == "give_back" && a.is_empty())
+}
+
+/// `give_back()` statements to `__back = 1; return;`, in the kernel's body (helpers cannot give back); whether there was one
+fn give_back(b: &mut Block) -> bool {
+    let mut any = false;
+    if b.tail.as_ref().is_some_and(|t| is_give_back(t)) {
+        let t = b.tail.take().unwrap();
+        b.stmts.push(Stmt::Expr(*t));
+    }
+    let mut out = Vec::with_capacity(b.stmts.len());
+    for mut st in std::mem::take(&mut b.stmts) {
+        match &mut st {
+            Stmt::Expr(x) if is_give_back(x) => {
+                let sp = x.sp;
+                out.push(Stmt::Assign { place: e(EK::Name(BACK.into()), sp), op: None, val: Expr { k: EK::Int(1), ty: Ty::U32, sp } });
+                out.push(Stmt::Return(None, sp));
+                any = true;
+                continue;
+            }
+            Stmt::If { then, els, .. } => {
+                any |= give_back(then);
+                if let Some(x) = els {
+                    any |= give_back(x);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::For { body, .. } => any |= give_back(body),
+            _ => {}
+        }
+        out.push(st);
+    }
+    b.stmts = out;
+    any
 }
 
 fn vis_tokens(v: &[T]) -> TokenStream {

@@ -56,37 +56,59 @@ is generated. `fast_exp fast_ln fast_powf` (f32) are the GPU's own instructions.
 Measured (examples/lang.rs): GPU = CPU bit for bit, f32 and f64; f64 exp / ln / ln_1p within 1-2 ulp of std / libm,
 powf 3 ulp, ln_gamma / digamma 1e-14 / 1e-15 relative to max(1, |value|); f32 1e-7 - 3e-6 from the f64 values.
 
-## Execution
+## Execution: one call, both targets at once
 
-`he_gpu::launch` is what the generated host function calls:
+A call is n items. The GPU and the pool work on the same call at the same time, from its two ends:
 
-1. Too little work in total (`cost`), no device, or the lane backed up: the generated CPU function runs on the pool, item
-   by item, on the caller's own data. The CPU function is generated from the same parsed body (it is not the user's text),
-   with the same pinned semantics. An item whose cost is above the per-thread limit (`max`) stays on the CPU too.
-2. Otherwise the caller packs its items (rags deduplicated by address and laid out in one word buffer, items sorted by
-   `order` so a warp gets similar lengths, an item record of offsets / lengths / column values), queues the request,
-   computes its CPU share meanwhile, and helps the pool until the lane has run it.
-3. The lane (one thread, owns the device) concatenates queued requests of the same kernel and tables into one dispatch
-   sized by measured throughput, runs it, and writes each request's results back.
+- Items are laid out once: those the device may take (cost <= `max`) first, largest `order` first, then the rest.
+- The lane takes chunks from the front, the pool's threads take small blocks from the back; they meet somewhere in the
+  middle. Nothing is assigned up front and nothing waits: no device, a device still opening, tables not uploaded yet, a
+  slow or busy GPU all mean the pool simply takes more of the call. A call costing less than `min` stays on the pool.
+- A chunk the device has finished is handed back as pieces; the pool's threads take those first (they hold device memory),
+  in blocks, and turn each item into its result: the generated decode, or the caller's own `fin` (below).
+- The call returns when every item is done. The caller's thread works like the pool's.
 
-So there is one queue and no balancing knob: callers fall back to the pool when the GPU is busy, the GPU takes whole
-batches when it is free.
+The lane is one thread that owns the device. It keeps SLOTS (3) sets of buffers and command buffers: while the device runs
+one chunk the lane packs the next one straight into another slot's mapped memory, and the pool finishes a third. A slot is
+packed again only when every piece read from it is gone. Packing is serial on the lane (rag slices once each, deduplicated
+by address, records, uniforms): a few hundred ns an item, under what any kernel worth a GPU costs on the device; it does
+not compete with the pool for threads.
+
+Chunk size: the first chunk of a kernel is FIRST items (to measure it); then about TARGET_S of the whole chunk's time
+(packing to results) at the measured rate, at least FILL items, never past HARD_S (the driver's watchdog), the scratch /
+put limits of a binding or the workgroup limit; and never more than the device's share of what is left between the ends
+(rates of both targets), so the last chunk does not keep the pool waiting.
+
+Concurrent calls of one kernel with the same tables share dispatches (the lane takes from the fronts of all of them). A
+kernel with accumulators does not share: each chunk's sums are added into the caller's array when it is done.
+
+### Finishing on the CPU: `NAME_with`
+
+Besides the host function the macro generates `NAME_with(.., cpu, fin) -> Vec<O>`: an item is either `cpu(i)` (all of
+its work on the pool, e.g. the caller's native code) or computed by the kernel on the device and then `fin(i, outs.., puts..)`
+on the pool, the puts as slices of device memory (32-bit element types). So a kernel can do the regular first part of a
+larger job and the CPU the rest, with no copy and no second pass.
+
+`give_back()` in a kernel ends the item and hands it to the CPU: its result is `cpu(i)`. For the cases a kernel does not
+handle (a rare input, an overflowing bound). A kernel that gives back needs `cpu = ..` for its plain host function, else
+only `NAME_with` is generated.
+
+### Resident tables
+
+`Resident::new` / `ResidentRef::new` queue the table's upload at once: the lane copies it in pieces (64 MB through a slot's
+staging buffer) between dispatches, while the pool does the work. A call whose tables are not up yet runs on the pool.
+Dropping the table frees its device copy (and waits for a piece being copied from it, if any).
 
 Buffers of a dispatch: items (records), data (rag words), uni (per-request uniform words, then the tables' and
 accumulators' lengths), out (per-item result words), scratch (+ group bases), put words (an item's puts back to back, their
-offsets and lengths in its record), one buffer per `Tab`, one per `Acc`. The caller's `Put` output is allocated whole
-before the call; the pool writes each item's range in place, the lane's results are copied into it.
-A kernel with accumulators does not share dispatches across requests (each request sums into its own; the caller adds the
-sums into its slice when the request is done). Scratch of a workgroup is interleaved by lane (element k of lane l at
-`base + k * 64 + l`) so the loads coalesce.
+offsets and lengths in its record), one buffer per `Tab`, one per `Acc`. Scratch of a workgroup is interleaved by lane
+(element k of lane l at `base + k * 64 + l`) so the loads coalesce.
 
-## Routing
+## Rates
 
-Per kernel the lane keeps three smoothed rates (cost per second): whole GPU dispatches, device time alone, and pool calls.
-A call stays on the pool when the GPU has been measured below 0.8 x the pool's rate (retried on the GPU every 16th call),
-when the device lacks a 64-bit feature the kernel uses, or when more than 0.5 s of device work is queued. A dispatch aims at
-0.25 s of device time but takes at least 32768 items (a GPU needs that many threads to fill) and never more than 1 s
-(the driver's watchdog). The first dispatch of a kernel takes 4096 items, to measure it.
+Per kernel the lane keeps smoothed rates (cost per second): the device's whole chunks, and the pool's (from its blocks,
+per thread). They size chunks only; there is no routing decision to get wrong. A device that fails (or times out, 60 s)
+is dropped: its pending items go back to the pool, later calls run on the pool.
 
 64-bit types are for correctness, not speed: consumer GPUs run f64 at 1/16 - 1/64 of f32 (an RTX 3060's f64 roughly
 matches a 24-thread CPU), integrated GPUs often have no f64 at all, i64 / u64 arithmetic is emulated in 32-bit pairs.

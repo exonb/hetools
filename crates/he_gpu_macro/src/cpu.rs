@@ -177,7 +177,7 @@ pub fn item(k: &Kernel) -> String {
     let ret = format!("({})", outs.iter().map(|p| format!("{},", p.ty.rust())).collect::<String>());
     let mut s = String::new();
     s.push_str(&format!(
-        "#[allow(unused_mut, unused_variables, unused_parens, unused_assignments, unused_labels, unused_braces, clippy::all)]\n#[inline]\nfn __item({}) -> {ret} {{\n",
+        "#[allow(unused_mut, unused_variables, unused_parens, unused_assignments, unused_labels, unused_braces, dead_code, clippy::all)]\n#[inline]\nfn __item({}) -> {ret} {{\n",
         args.join(", ")
     ));
     // float `/` and `sqrt` are the CPU's own (correctly rounded); their GPU helpers are not needed here

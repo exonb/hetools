@@ -20,6 +20,8 @@ pub struct KernelDef {
     pub puts: &'static [(u32, u32)],
     pub int64: bool,
     pub float64: bool,
+    /// the output word an item that gave back (`give_back()`) sets, u32::MAX: the kernel never gives back
+    pub back: u32,
 }
 
 pub enum Arg<'a> {
@@ -67,15 +69,19 @@ impl<T: Pod> TabSrc<T> for Vec<T> {
     }
 }
 
-/// A table kept on the device from its first use until it is dropped (a genome, an index, a large design).
+/// A table kept on the device from its creation until it is dropped (a genome, an index, a large design).
 pub struct Resident<T: Pod> {
     data: Vec<T>,
     id: u64,
 }
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 impl<T: Pod> Resident<T> {
+    /// Starts its upload (the lane copies it between dispatches; calls that use it run on the pool until it is up).
     pub fn new(data: Vec<T>) -> Self {
-        Resident { data, id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // the vector's buffer does not move with the `Resident`, and lives until its drop (which ends the upload)
+        crate::lane::upload(id, bytes(&data));
+        Resident { data, id }
     }
 }
 impl<T: Pod> std::ops::Deref for Resident<T> {
@@ -99,14 +105,17 @@ impl<T: Pod> Drop for Resident<T> {
 }
 
 /// A table the caller already holds (an index in mapped memory), uploaded once like `Resident` without a copy on the host;
-/// its device copy is freed when it is dropped.
+/// its device copy is freed when it is dropped (which waits for a piece being copied from it).
 pub struct ResidentRef<'a, T: Pod> {
     data: &'a [T],
     id: u64,
 }
 impl<'a, T: Pod> ResidentRef<'a, T> {
+    /// Starts its upload, as `Resident::new`.
     pub fn new(data: &'a [T]) -> Self {
-        ResidentRef { data, id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::lane::upload(id, bytes(data));
+        ResidentRef { data, id }
     }
 }
 impl<T: Pod> std::ops::Deref for ResidentRef<'_, T> {
@@ -244,4 +253,21 @@ impl<T: Bits, const N: usize> Bits for [T; N] {
             x.put(&mut w[i * T::WORDS..]);
         }
     }
+}
+
+/// Types whose device words are the values themselves: a put of them is viewed in place (`NAME_with`).
+///
+/// # Safety
+/// 32-bit plain types (and arrays of them) only.
+pub unsafe trait View32: Copy {}
+unsafe impl View32 for u32 {}
+unsafe impl View32 for i32 {}
+unsafe impl View32 for f32 {}
+unsafe impl<T: View32, const N: usize> View32 for [T; N] {}
+
+/// Device words as the values they hold.
+pub fn view<T: View32>(w: &[u32]) -> &[T] {
+    let n = std::mem::size_of_val(w) / std::mem::size_of::<T>();
+    // SAFETY: T is made of 32-bit plain values (any bit pattern valid, u32 alignment)
+    unsafe { std::slice::from_raw_parts(w.as_ptr() as *const T, n) }
 }

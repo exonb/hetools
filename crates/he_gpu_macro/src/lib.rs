@@ -118,10 +118,9 @@ fn build(attr: TokenStream, item: TokenStream) -> Res<String> {
             PK::Scr { .. } | PK::Out | PK::Put { .. } => {}
         }
     }
-    let outs: Vec<&Param> = ps.iter().filter(|p| matches!(p.kind, PK::Out)).collect();
     let puts: Vec<usize> = (0..ps.len()).filter(|&i| matches!(ps[i].kind, PK::Put { .. })).collect();
     // returned in parameter order: an Out as one value per item, a Put as the items' elements back to back
-    let rets: Vec<&Param> = ps.iter().filter(|p| matches!(p.kind, PK::Out | PK::Put { .. })).collect();
+    let rets: Vec<&Param> = ps.iter().filter(|p| matches!(p.kind, PK::Out | PK::Put { .. }) && p.name != parse::BACK).collect();
     let ret = match rets.len() {
         0 => "()".to_string(),
         1 => format!("::std::vec::Vec<{}>", rets[0].ty.rust()),
@@ -178,24 +177,21 @@ fn build(attr: TokenStream, item: TokenStream) -> Res<String> {
                  if __s{i}.len() < __l{i} {{ __s{i}.resize(__l{i}, {z}); }} {cpu_body} }}) }}"
         );
     }
-    let mut dec = Vec::new();
-    let mut w = 0u32;
-    for p in &outs {
-        let n = p.ty.words();
-        dec.push(format!("<{} as ::he_gpu::Bits>::get(&__w[{w}..{}])", p.ty.rust(), w + n));
-        w += n;
-    }
-    let vs: Vec<String> = (0..outs.len()).map(|j| format!("__v{j}")).collect();
+    // device results: the outputs a caller sees (not the hidden give-back word), at their words of the item's record
+    let back = ps.iter().position(|p| p.name == parse::BACK);
+    let host_outs: Vec<usize> = (0..ps.len()).filter(|&i| matches!(ps[i].kind, PK::Out) && Some(i) != back).collect();
+    let dec: Vec<String> = host_outs.iter().map(|&i| format!("<{} as ::he_gpu::Bits>::get(&__w[{}..{}]),", ps[i].ty.rust(), lay.slot[i], lay.slot[i] + ps[i].ty.words())).collect();
+    let vs: Vec<String> = (0..host_outs.len()).map(|j| format!("__v{j}")).collect();
     let mut result = format!(
         "{} for __x in __r {{ {} }}",
         vs.iter().map(|v| format!("let mut {v} = ::std::vec::Vec::with_capacity(__n);")).collect::<String>(),
-        (0..outs.len()).map(|j| format!("__v{j}.push(__x.{j});")).collect::<String>()
+        (0..host_outs.len()).map(|j| format!("__v{j}.push(__x.{j});")).collect::<String>()
     );
     let mut names = Vec::new();
     let mut j = 0;
     for (i, p) in ps.iter().enumerate() {
         match p.kind {
-            PK::Out => {
+            PK::Out if Some(i) != back => {
                 names.push(format!("__v{j}"));
                 j += 1;
             }
@@ -244,23 +240,27 @@ fn build(attr: TokenStream, item: TokenStream) -> Res<String> {
         })
         .collect();
     let put_defs: Vec<String> = puts.iter().map(|&i| format!("({}, {})", lay.slot[i], ps[i].ty.words())).collect();
-    let mut put_pre = String::new();
-    let mut sink = String::new();
+    // per put: its length per item; the plain function also allocates the output and copies device words into it
+    let mut put_lens = String::new();
+    let mut put_out = String::new();
+    let mut put_fin = String::new();
     for (pi, &i) in puts.iter().enumerate() {
         let PK::Put { len } = &ps[i].kind else { unreachable!() };
         let t = ps[i].ty.rust();
-        put_pre += &format!(
+        put_lens += &format!(
             "#[allow(unused_variables, clippy::all)]
-             let __pl{i} = |__i: usize| -> usize {{ {view} ({len}) as usize }};
-             let __po{i}: ::std::vec::Vec<usize> = ::core::iter::once(0).chain((0..__n).scan(0usize, |__s, __i| {{ *__s += __pl{i}(__i); ::core::option::Option::Some(*__s) }})).collect();
+             let __pl{i} = |__i: usize| -> usize {{ {view} ({len}) as usize }};\n"
+        );
+        put_out += &format!(
+            "let __po{i}: ::std::vec::Vec<usize> = ::core::iter::once(0).chain((0..__n).scan(0usize, |__s, __i| {{ *__s += __pl{i}(__i); ::core::option::Option::Some(*__s) }})).collect();
              let mut __pv{i}: ::std::vec::Vec<{t}> = ::std::vec![{z}; __po{i}[__n]];
              let __pp{i} = ::he_gpu::PutPtr(__pv{i}.as_mut_ptr());\n",
             z = cpu::zero(&ps[i].ty)
         );
         // SAFETY: item __i's range, as in the CPU closure
-        sink += &format!(
-            "{pi} => {{ let __o = unsafe {{ __pp{i}.range(__po{i}[__i], __po{i}[__i + 1]) }};
-               for (__e, __c) in __o.iter_mut().zip(__w.chunks_exact({w})) {{ *__e = <{t} as ::he_gpu::Bits>::get(__c); }} }}\n",
+        put_fin += &format!(
+            "{{ let __o = unsafe {{ __pp{i}.range(__po{i}[__i], __po{i}[__i + 1]) }};
+               for (__e, __c) in __o.iter_mut().zip(__g.put({pi}).chunks_exact({w})) {{ *__e = <{t} as ::he_gpu::Bits>::get(__c); }} }}\n",
             w = ps[i].ty.words()
         );
     }
@@ -270,37 +270,33 @@ fn build(attr: TokenStream, item: TokenStream) -> Res<String> {
         None => "::core::option::Option::None".to_string(),
     };
     let order_fn = order.map_or(String::new(), |o| format!("let __order = |__i: usize| -> u64 {{ {view} ({o}) as u64 }};"));
-    Ok(format!(
-        r#"
-{vis} fn {name}<{gen}>({args}) -> {ret} {{
-    {item_fn}
-    static __K: ::he_gpu::KernelDef = ::he_gpu::KernelDef {{
-        name: "{name}", spirv: &[{spirv}], rec: {rec}, uni_words: {uni}, out_words: {outw}, n_tab: {ntab}, n_acc: {nacc},
-        rags: &[{rag_defs}], cols: &[{col_defs}], scrs: &[{scr_defs}], puts: &[{put_defs}], int64: {i64_}, float64: {f64_},
-    }};
-    {prologue}
+    let kdef = format!("__HE_GPU_{}", k.name.to_uppercase());
+    let back_word = back.map_or("u32::MAX".to_string(), |i| lay.slot[i].to_string());
+    // shared by both host functions: the kernel, its arguments, cost / order / put lengths
+    let common = format!(
+        "{prologue}
     let __n = {first}.len();
     {same_len}
-    {put_pre}
+    {put_lens}
     #[allow(unused_variables, clippy::all)]
     let __cost = |__i: usize| -> u64 {{ {view} ({cost}) as u64 }};
     #[allow(unused_variables, clippy::all)]
     {order_fn}
-    #[allow(unused_variables, clippy::all)]
-    let __cpu = |__i: usize| {{ {view} {cpu_body} }};
-    let __dec = |__w: &[u32]| ({dec});
-    #[allow(unused_variables, clippy::all)]
-    let __put = |__i: usize, __p: usize, __w: &[u32]| match __p {{ {sink} _ => {{}} }};
-    let __r = ::he_gpu::Launch {{
-        kernel: &__K, n: __n, args: &[{launch_args}], cost: &__cost, order: {order_arg}, max: ({max}) as u64, min: ({min}) as u64, put: &__put,
-    }}.run(&__cpu, &__dec);
-    {result}
-}}
+    let __launch = ::he_gpu::Launch {{
+        kernel: &{kdef}, n: __n, args: &[{launch_args}], cost: &__cost, order: {order_arg}, max: ({max}) as u64, min: ({min}) as u64,
+    }};",
+        first = first.name,
+        launch_args = launch_args.join(", "),
+    );
+    let mut out = format!(
+        r#"
+#[allow(non_upper_case_globals)]
+static {kdef}: ::he_gpu::KernelDef = ::he_gpu::KernelDef {{
+    name: "{name}", spirv: &[{spirv}], rec: {rec}, uni_words: {uni}, out_words: {outw}, n_tab: {ntab}, n_acc: {nacc},
+    rags: &[{rag_defs}], cols: &[{col_defs}], scrs: &[{scr_defs}], puts: &[{put_defs}], int64: {i64_}, float64: {f64_}, back: {back_word},
+}};
 "#,
-        vis = k.vis,
         name = k.name,
-        gen = gen.join(", "),
-        args = args.join(", "),
         rec = lay.rec,
         uni = lay.uni_words,
         outw = lay.out_words,
@@ -310,8 +306,74 @@ fn build(attr: TokenStream, item: TokenStream) -> Res<String> {
         col_defs = col_defs.join(", "),
         scr_defs = scr_defs.join(", "),
         put_defs = put_defs.join(", "),
-        first = first.name,
-        dec = dec.iter().map(|d| format!("{d},")).collect::<String>(),
-        launch_args = launch_args.join(", "),
-    ))
+    );
+    // the plain host function: not for a kernel that gives back without a CPU version (its own CPU target would give back too)
+    if back.is_none() || cpu_over.is_some() {
+        out += &format!(
+            r#"
+{vis} fn {name}<{gen}>({args}) -> {ret} {{
+    {item_fn}
+    {common}
+    {put_out}
+    #[allow(unused_variables, clippy::all)]
+    let __cpu = |__i: usize| {{ {view} {cpu_body} }};
+    #[allow(unused_variables, clippy::all)]
+    let __fin = |__i: usize, __g: &::he_gpu::Got| {{ {put_fin} let __w = __g.out(); ({dec}) }};
+    let __r = __launch.share(&__cpu, &__fin);
+    {result}
+}}
+"#,
+            vis = k.vis,
+            name = k.name,
+            gen = gen.join(", "),
+            args = args.join(", "),
+            dec = dec.concat(),
+        );
+    }
+    // `NAME_with`: the caller's CPU path and finish (outputs by value, puts as device-memory slices)
+    let mut fin_tys = Vec::new();
+    let mut fin_args = Vec::new();
+    for (i, p) in ps.iter().enumerate() {
+        match p.kind {
+            PK::Out if Some(i) != back => {
+                fin_tys.push(p.ty.rust());
+                fin_args.push(format!("<{} as ::he_gpu::Bits>::get(&__w[{}..{}])", p.ty.rust(), lay.slot[i], lay.slot[i] + p.ty.words()));
+            }
+            PK::Put { .. } => {
+                if !view32(&p.ty) {
+                    return err(p.sp, "a `Put` of NAME_with is a slice of device words: element types u32 / i32 / f32 (or arrays of them)");
+                }
+                let pi = puts.iter().position(|&x| x == i).unwrap();
+                fin_tys.push(format!("&[{}]", p.ty.rust()));
+                fin_args.push(format!("::he_gpu::view::<{}>(__g.put({pi}))", p.ty.rust()));
+            }
+            _ => {}
+        }
+    }
+    let gen_with = gen.iter().map(|g| format!("{g}, ")).collect::<String>();
+    out += &format!(
+        r#"
+#[allow(clippy::too_many_arguments)]
+{vis} fn {name}_with<{gen_with}__O: ::core::marker::Send>({args}, cpu: impl Fn(usize) -> __O + ::core::marker::Sync, fin: impl Fn(usize, {fin_tys}) -> __O + ::core::marker::Sync) -> ::std::vec::Vec<__O> {{
+    {common}
+    let __fin = |__i: usize, __g: &::he_gpu::Got| {{ let __w = __g.out(); fin(__i, {fin_args}) }};
+    __launch.share(&cpu, &__fin)
+}}
+"#,
+        vis = k.vis,
+        name = k.name,
+        args = args.join(", "),
+        fin_tys = fin_tys.join(", "),
+        fin_args = fin_args.join(", "),
+    );
+    Ok(out)
+}
+
+/// element types whose device words are the values themselves (a put viewed in place)
+fn view32(t: &Ty) -> bool {
+    match t {
+        Ty::U32 | Ty::I32 | Ty::F32 => true,
+        Ty::Arr(e, _) => view32(e),
+        _ => false,
+    }
 }

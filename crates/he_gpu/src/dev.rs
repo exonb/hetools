@@ -1,9 +1,12 @@
-//! One Vulkan device with one compute queue: buffers, compute kernels (SPIR-V, storage buffers + push constants), and one
-//! synchronous submit (upload, dispatch, download, wait). Used from the lane's own thread only.
+//! One Vulkan device with one compute queue: buffers, compute kernels (SPIR-V, storage buffers + push constants), and SLOTS
+//! command buffers, each submitted on its own (upload, dispatch, download) and polled. Used from the lane's own thread only.
 
 use crate::vk::{self, check, Handle, Ptr};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+
+/// command buffers (and descriptor sets per kernel) in flight at once
+pub const SLOTS: usize = 3;
 
 pub struct Gpu {
     pub name: String,
@@ -19,8 +22,8 @@ pub struct Gpu {
     dev: Ptr,
     queue: Ptr,
     mem: vk::MemProps,
-    cb: Ptr,
-    fence: Handle,
+    cbs: Vec<Ptr>,
+    fences: Vec<Handle>,
 }
 
 pub struct Buf {
@@ -34,7 +37,7 @@ pub struct Buf {
 pub struct Kernel {
     layout: Handle,
     pipe: Handle,
-    set: Handle,
+    sets: Vec<Handle>,
     n_bind: u32,
 }
 
@@ -125,12 +128,14 @@ impl Gpu {
             let pci = vk::CmdPoolCreateInfo { s_type: vk::ST_COMMAND_POOL_CREATE_INFO, next: null(), flags: vk::POOL_RESET_BUFFER, family: fam };
             let mut pool: Handle = 0;
             check((d.vkCreateCommandPool)(dev, &pci, null(), &mut pool), "vkCreateCommandPool")?;
-            let cai = vk::CmdBufAllocInfo { s_type: vk::ST_COMMAND_BUFFER_ALLOCATE_INFO, next: null(), pool, level: 0, count: 1 };
-            let mut cb: Ptr = null_mut();
-            check((d.vkAllocateCommandBuffers)(dev, &cai, &mut cb), "vkAllocateCommandBuffers")?;
+            let cai = vk::CmdBufAllocInfo { s_type: vk::ST_COMMAND_BUFFER_ALLOCATE_INFO, next: null(), pool, level: 0, count: SLOTS as u32 };
+            let mut cbs: Vec<Ptr> = vec![null_mut(); SLOTS];
+            check((d.vkAllocateCommandBuffers)(dev, &cai, cbs.as_mut_ptr()), "vkAllocateCommandBuffers")?;
             let fci = vk::FenceCreateInfo { s_type: vk::ST_FENCE_CREATE_INFO, next: null(), flags: 0 };
-            let mut fence: Handle = 0;
-            check((d.vkCreateFence)(dev, &fci, null(), &mut fence), "vkCreateFence")?;
+            let mut fences: Vec<Handle> = vec![0; SLOTS];
+            for f in &mut fences {
+                check((d.vkCreateFence)(dev, &fci, null(), f), "vkCreateFence")?;
+            }
             let integrated = props.device_type() == vk::DEVICE_TYPE_INTEGRATED;
             let shared = vk::MEM_DEVICE_LOCAL | vk::MEM_HOST_VISIBLE | vk::MEM_HOST_COHERENT;
             let direct = integrated && mem.types[..mem.n_types as usize].iter().any(|t| t.flags & shared == shared);
@@ -145,8 +150,8 @@ impl Gpu {
                 dev,
                 queue,
                 mem,
-                cb,
-                fence,
+                cbs,
+                fences,
             })
         }
     }
@@ -257,61 +262,69 @@ impl Gpu {
             };
             let mut pipe: Handle = 0;
             check((self.d.vkCreateComputePipelines)(self.dev, 0, 1, &cpci, null(), &mut pipe), "vkCreateComputePipelines")?;
-            let ps = vk::PoolSize { desc_type: vk::DESC_STORAGE_BUFFER, count: n_bind };
-            let dpci = vk::DescPoolCreateInfo { s_type: vk::ST_DESCRIPTOR_POOL_CREATE_INFO, next: null(), flags: 0, max_sets: 1, n_sizes: 1, sizes: &ps };
+            let ps = vk::PoolSize { desc_type: vk::DESC_STORAGE_BUFFER, count: n_bind.max(1) * SLOTS as u32 };
+            let dpci = vk::DescPoolCreateInfo { s_type: vk::ST_DESCRIPTOR_POOL_CREATE_INFO, next: null(), flags: 0, max_sets: SLOTS as u32, n_sizes: 1, sizes: &ps };
             let mut pool: Handle = 0;
             check((self.d.vkCreateDescriptorPool)(self.dev, &dpci, null(), &mut pool), "vkCreateDescriptorPool")?;
-            let dsai = vk::DescSetAllocInfo { s_type: vk::ST_DESCRIPTOR_SET_ALLOCATE_INFO, next: null(), pool, n: 1, layouts: &sl };
-            let mut set: Handle = 0;
-            check((self.d.vkAllocateDescriptorSets)(self.dev, &dsai, &mut set), "vkAllocateDescriptorSets")?;
-            Ok(Kernel { layout, pipe, set, n_bind })
+            let layouts = [sl; SLOTS];
+            let dsai = vk::DescSetAllocInfo { s_type: vk::ST_DESCRIPTOR_SET_ALLOCATE_INFO, next: null(), pool, n: SLOTS as u32, layouts: layouts.as_ptr() };
+            let mut sets: Vec<Handle> = vec![0; SLOTS];
+            check((self.d.vkAllocateDescriptorSets)(self.dev, &dsai, sets.as_mut_ptr()), "vkAllocateDescriptorSets")?;
+            Ok(Kernel { layout, pipe, sets, n_bind })
         }
     }
 
-    /// One submit: copy `up` (host -> device, bytes), run `k` over `groups` workgroups on `binds`, copy `down` (device -> host),
-    /// and wait for it.
-    pub fn run(&self, k: &Kernel, binds: &[&Buf], push: &[u8], groups: u32, up: &[(&Buf, &Buf, u64)], down: &[(&Buf, &Buf, u64)]) -> Result<(), String> {
-        assert_eq!(binds.len() as u32, k.n_bind);
-        let infos: Vec<vk::DescBufferInfo> = binds.iter().map(|b| vk::DescBufferInfo { buffer: b.buf, offset: 0, range: vk::WHOLE }).collect();
-        let writes: Vec<vk::WriteDescSet> = (0..k.n_bind)
-            .map(|i| vk::WriteDescSet {
-                s_type: vk::ST_WRITE_DESCRIPTOR_SET,
-                next: null(),
-                set: k.set,
-                binding: i,
-                element: 0,
-                count: 1,
-                desc_type: vk::DESC_STORAGE_BUFFER,
-                images: null(),
-                buffers: &infos[i as usize],
-                views: null(),
-            })
-            .collect();
+    /// Submit on `slot` (whose previous work is done): copy `up` (host -> device: source, destination, bytes, destination
+    /// offset), run `k` over `groups` workgroups on `binds` if given, copy `down` (device -> host, bytes). `done` says when it has
+    /// finished.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit(&self, slot: usize, k: Option<&Kernel>, binds: &[&Buf], push: &[u8], groups: u32, up: &[(&Buf, &Buf, u64, u64)], down: &[(&Buf, &Buf, u64)]) -> Result<(), String> {
         let barrier = |src: u32, dst: u32| vk::MemBarrier { s_type: vk::ST_MEMORY_BARRIER, next: null(), src, dst };
-        let (d, cb) = (&self.d, self.cb);
-        // SAFETY: Vulkan calls on this device; the previous submit was waited for, so the set and the command buffer are free
+        let (d, cb) = (&self.d, self.cbs[slot]);
+        // SAFETY: Vulkan calls on this device; the slot's previous submit has finished (`done`), so its descriptor sets and
+        // command buffer are free
         unsafe {
-            (d.vkUpdateDescriptorSets)(self.dev, writes.len() as u32, writes.as_ptr(), 0, null());
+            if let Some(k) = k {
+                assert_eq!(binds.len() as u32, k.n_bind);
+                let infos: Vec<vk::DescBufferInfo> = binds.iter().map(|b| vk::DescBufferInfo { buffer: b.buf, offset: 0, range: vk::WHOLE }).collect();
+                let writes: Vec<vk::WriteDescSet> = (0..k.n_bind)
+                    .map(|i| vk::WriteDescSet {
+                        s_type: vk::ST_WRITE_DESCRIPTOR_SET,
+                        next: null(),
+                        set: k.sets[slot],
+                        binding: i,
+                        element: 0,
+                        count: 1,
+                        desc_type: vk::DESC_STORAGE_BUFFER,
+                        images: null(),
+                        buffers: &infos[i as usize],
+                        views: null(),
+                    })
+                    .collect();
+                (d.vkUpdateDescriptorSets)(self.dev, writes.len() as u32, writes.as_ptr(), 0, null());
+            }
             check((d.vkResetCommandBuffer)(cb, 0), "vkResetCommandBuffer")?;
             let bi = vk::CmdBufBeginInfo { s_type: vk::ST_COMMAND_BUFFER_BEGIN_INFO, next: null(), flags: vk::CB_ONE_TIME, inherit: null() };
             check((d.vkBeginCommandBuffer)(cb, &bi), "vkBeginCommandBuffer")?;
-            for (src, dst, n) in up.iter().filter(|x| x.2 > 0) {
-                let r = vk::BufferCopy { src: 0, dst: 0, size: *n };
+            for (src, dst, n, at) in up.iter().filter(|x| x.2 > 0) {
+                let r = vk::BufferCopy { src: 0, dst: *at, size: *n };
                 (d.vkCmdCopyBuffer)(cb, src.buf, dst.buf, 1, &r);
             }
             if !up.is_empty() {
                 let b = barrier(vk::ACC_TRANSFER_WRITE, vk::ACC_SHADER_READ | vk::ACC_SHADER_WRITE);
                 (d.vkCmdPipelineBarrier)(cb, vk::PIPE_TRANSFER, vk::PIPE_COMPUTE, 0, 1, &b, 0, null(), 0, null());
             }
-            (d.vkCmdBindPipeline)(cb, vk::BIND_COMPUTE, k.pipe);
-            (d.vkCmdBindDescriptorSets)(cb, vk::BIND_COMPUTE, k.layout, 0, 1, &k.set, 0, null());
-            if !push.is_empty() {
-                (d.vkCmdPushConstants)(cb, k.layout, vk::STAGE_COMPUTE, 0, push.len() as u32, push.as_ptr() as *const c_void);
+            if let Some(k) = k {
+                (d.vkCmdBindPipeline)(cb, vk::BIND_COMPUTE, k.pipe);
+                (d.vkCmdBindDescriptorSets)(cb, vk::BIND_COMPUTE, k.layout, 0, 1, &k.sets[slot], 0, null());
+                if !push.is_empty() {
+                    (d.vkCmdPushConstants)(cb, k.layout, vk::STAGE_COMPUTE, 0, push.len() as u32, push.as_ptr() as *const c_void);
+                }
+                (d.vkCmdDispatch)(cb, groups, 1, 1);
             }
-            (d.vkCmdDispatch)(cb, groups, 1, 1);
             if down.is_empty() {
-                let b = barrier(vk::ACC_SHADER_WRITE, vk::ACC_HOST_READ);
-                (d.vkCmdPipelineBarrier)(cb, vk::PIPE_COMPUTE, vk::PIPE_HOST, 0, 1, &b, 0, null(), 0, null());
+                let b = barrier(vk::ACC_SHADER_WRITE | vk::ACC_TRANSFER_WRITE, vk::ACC_HOST_READ);
+                (d.vkCmdPipelineBarrier)(cb, vk::PIPE_COMPUTE | vk::PIPE_TRANSFER, vk::PIPE_HOST, 0, 1, &b, 0, null(), 0, null());
             } else {
                 let b = barrier(vk::ACC_SHADER_WRITE, vk::ACC_TRANSFER_READ);
                 (d.vkCmdPipelineBarrier)(cb, vk::PIPE_COMPUTE, vk::PIPE_TRANSFER, 0, 1, &b, 0, null(), 0, null());
@@ -334,15 +347,32 @@ impl Gpu {
                 n_signal: 0,
                 signal: null(),
             };
-            check((d.vkQueueSubmit)(self.queue, 1, &si, self.fence), "vkQueueSubmit")?;
-            // a dispatch is sized to well under a second; 60 s means the device is gone
-            let r = (d.vkWaitForFences)(self.dev, 1, &self.fence, 1, 60_000_000_000);
+            check((d.vkQueueSubmit)(self.queue, 1, &si, self.fences[slot]), "vkQueueSubmit")
+        }
+    }
+
+    /// Whether the slot's submit has finished (then its fence is reset for the next one).
+    pub fn done(&self, slot: usize) -> Result<bool, String> {
+        // SAFETY: the slot's fence, signalled by its one submit
+        unsafe {
+            let r = (self.d.vkWaitForFences)(self.dev, 1, &self.fences[slot], 1, 0);
             if r == vk::TIMEOUT {
-                return Err("GPU timeout".into());
+                return Ok(false);
             }
             check(r, "vkWaitForFences")?;
-            check((d.vkResetFences)(self.dev, 1, &self.fence), "vkResetFences")?;
+            check((self.d.vkResetFences)(self.dev, 1, &self.fences[slot]), "vkResetFences")?;
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// Wait until one of `slots` (submitted) has finished, or `ns` nanoseconds.
+    pub fn wait_any(&self, slots: &[usize], ns: u64) -> Result<(), String> {
+        let f: Vec<Handle> = slots.iter().map(|&s| self.fences[s]).collect();
+        // SAFETY: fences of submitted slots
+        let r = unsafe { (self.d.vkWaitForFences)(self.dev, f.len() as u32, f.as_ptr(), 0, ns) };
+        if r == vk::TIMEOUT {
+            return Ok(());
+        }
+        check(r, "vkWaitForFences")
     }
 }
