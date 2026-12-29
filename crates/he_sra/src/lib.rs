@@ -4,8 +4,10 @@
 //! the physical columns READ (2na), ALTREAD (4na codes of ambiguous bases, OR-ed into the spot's tail) and
 //! ORIGINAL_QUALITY / QUALITY (phred), cut into reads by READ_LEN and kept by READ_TYPE (biological), as
 //! `fasterq-dump --split-files`: a paired run gives mate 1 and mate 2, named `ACC.SPOT`, quality as phred+33.
-//! Spot descriptors (READ_LEN / READ_TYPE) must be static (table metadata), as in current Illumina loads;
-//! physical descriptors (izip), SRA Lite (no quality) and aligned runs (cSRA) are refused with a message.
+//! Spot descriptors (READ_LEN / READ_TYPE) are static (table metadata) in current Illumina loads. A run of one
+//! read per spot whose lengths vary (long reads) stores READ_LEN as a column: the read is then the whole READ row,
+//! whose length the page map gives. Spots of several reads of varying length, SRA Lite (no quality) and aligned
+//! runs (cSRA) are refused with a message.
 //! Log-odds qualities (early Illumina loads) are turned into phred.
 //!
 //! Columns are indexed at open; blobs are decoded on demand and independently, so ranges of spots decode in
@@ -30,16 +32,17 @@ pub struct Run {
     qual: Option<Column>,
     /// stored quality byte -> phred+33
     phred: [u8; 256],
-    /// biological reads: (start, length) inside the spot
+    /// biological reads: (start, length) inside the spot; one read of any length: `(0, 0)`
     reads: Vec<(usize, usize)>,
-    spot_len: usize,
+    /// None: one read per spot, as long as its row
+    spot_len: Option<usize>,
     rna: bool,
     first: i64,
     end: i64,
 }
 
-/// One range of spots decoded: the reads of each mate (single-end: mate 2 empty). With a static layout every
-/// spot has the same reads, so a pair never loses a mate.
+/// One range of spots decoded: the reads of each mate (single-end: mate 2 empty). Every spot
+/// of a run has the same reads, so a pair never loses a mate.
 #[derive(Default)]
 pub struct Spots {
     pub mates: [Vec<Rec>; 2],
@@ -69,21 +72,28 @@ impl Run {
         ensure!(k.file(&format!("{tbl}col/CMP_READ/idx1")).is_none(), "{}: aligned run (cSRA, not supported)", p.display());
         ensure!(k.file(&format!("{tbl}col/READ/idx1")).is_some(), "{}: no READ column", p.display());
         let md = meta::parse(&k.read_all(&format!("{tbl}md/cur"))?)?;
-        for c in ["READ_LEN", "READ_TYPE", "READ_START", "READ_SEG"] {
-            ensure!(k.file(&format!("{tbl}col/{c}/idx1")).is_none(), "{}: physical {c} (variable spot layout, not supported yet)", p.display());
+        let physical = |c: &str| k.file(&format!("{tbl}col/{c}/idx1")).is_some();
+        for c in ["READ_TYPE", "READ_SEG"] {
+            ensure!(!physical(c), "{}: physical {c} (variable spot layout, not supported)", p.display());
         }
         let stat = |c: &str| meta::find(&md, &format!("col/{c}/row")).map(|n| n.value.clone());
-        let lens: Vec<usize> = stat("READ_LEN")
-            .with_context(|| format!("{}: no READ_LEN", p.display()))?
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
-            .collect();
         let types = stat("READ_TYPE").with_context(|| format!("{}: no READ_TYPE", p.display()))?;
+        let any_len = physical("READ_LEN") || physical("READ_START");
+        ensure!(!any_len || types.len() == 1 && types[0] & 1 != 0, "{}: {} reads per spot of varying length (not supported)", p.display(), types.len());
+        let lens: Vec<usize> = if any_len {
+            vec![0]
+        } else {
+            stat("READ_LEN")
+                .with_context(|| format!("{}: no READ_LEN", p.display()))?
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+                .collect()
+        };
         ensure!(types.len() == lens.len(), "{}: READ_TYPE / READ_LEN differ in length", p.display());
         let mut reads = vec![];
         let mut s = 0;
         for (&l, &t) in lens.iter().zip(&types) {
-            if t & 1 != 0 && l > 0 {
+            if t & 1 != 0 && (l > 0 || any_len) {
                 reads.push((s, l));
             }
             s += l;
@@ -108,7 +118,7 @@ impl Run {
         ensure!(alt.is_some() || !read.blobs.is_empty(), "{}: empty READ", p.display());
         let first = read.blobs.first().map_or(1, |b| b.start);
         let end = read.blobs.last().map_or(1, |b| b.start + b.span as i64);
-        Ok(Run { kar: k, acc, read, alt, qual, phred: phred_table(log_odds), reads, spot_len: s, rna, first, end })
+        Ok(Run { kar: k, acc, read, alt, qual, phred: phred_table(log_odds), reads, spot_len: (!any_len).then_some(s), rna, first, end })
     }
     pub fn accession(&self) -> &str {
         &self.acc
@@ -162,10 +172,13 @@ impl Run {
         let mut rd = Cur { c: &self.read, bits: 2, i: 0, b: None };
         let mut al = self.alt.as_ref().map(|c| Cur { c, bits: 8, i: 0, b: None });
         let mut ql = Cur { c: self.qual.as_ref().unwrap(), bits: 8, i: 0, b: None };
-        let mut code = vec![0u8; self.spot_len];
+        let mut code = vec![0u8; self.spot_len.unwrap_or(0)];
         for id in from..to {
             let (o, l) = cur(&mut rd, id)?.with_context(|| format!("spot {id}: no READ"))?;
-            ensure!(l == self.spot_len, "spot {id}: {l} bases, the layout says {}", self.spot_len);
+            match self.spot_len {
+                Some(n) => ensure!(l == n, "spot {id}: {l} bases, the layout says {n}"),
+                None => code.resize(l, 0),
+            }
             let d = &rd.b.as_ref().unwrap().data;
             for (j, c) in code.iter_mut().enumerate() {
                 let i = o + j;
@@ -185,6 +198,7 @@ impl Run {
             let qd = &ql.b.as_ref().unwrap().data;
             let name = format!("{}.{}", self.acc, id);
             for (m, &(s, rl)) in self.reads.iter().enumerate() {
+                let rl = if self.spot_len.is_none() { l } else { rl };
                 let mut seq: Vec<u8> = code[s..s + rl].iter().map(|&c| BASES[(c & 15) as usize]).collect();
                 if self.rna {
                     seq.iter_mut().filter(|b| **b == b'T').for_each(|b| *b = b'U');
