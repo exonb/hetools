@@ -118,3 +118,11 @@ impl Drop for Map {
         }
     }
 }
+
+#[cfg(not(any(windows, unix)))]
+impl Map {
+    /// There are no files to map here.
+    pub fn new(_: &File) -> io::Result<Map> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}

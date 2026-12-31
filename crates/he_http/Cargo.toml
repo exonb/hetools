@@ -9,4 +9,5 @@ description = "The part of HTTP/1.1 a small read-only server needs: GET (with on
 workspace = true
 
 [dependencies]
+he_crypt = { workspace = true }
 he_hash = { workspace = true }

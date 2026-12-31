@@ -1,6 +1,7 @@
-//! WebSocket (RFC 6455), the server's side, no extensions.
+//! WebSocket (RFC 6455) without extensions, both sides.
+use he_crypt::random;
 use he_hash::b64;
-use std::io::{self, BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
 
@@ -11,50 +12,110 @@ const PING: u8 = 9;
 const PONG: u8 = 10;
 const MAX: u64 = 64 << 20;
 
-/// The sending half; clones send on the same socket, message by message.
-#[derive(Clone)]
-pub struct WsOut(Arc<Mutex<TcpStream>>);
+struct To {
+    w: Box<dyn Write + Send>,
+    /// what lies under `w`, to end it
+    tcp: TcpStream,
+    /// a client masks what it sends (RFC 6455, 5.1)
+    masks: bool,
+    b: Vec<u8>,
+}
 
-pub struct WsIn(BufReader<TcpStream>, WsOut);
+/// The sending half; clones send on the same connection, message by message.
+#[derive(Clone)]
+pub struct WsOut(Arc<Mutex<To>>);
+
+pub struct WsIn {
+    r: Box<dyn BufRead + Send>,
+    tcp: TcpStream,
+    masked: bool,
+    out: WsOut,
+}
+
+/// The halves after the opening. `tcp`: the socket under `r` and `w`; `client`: which side this is.
+fn halves(r: Box<dyn BufRead + Send>, w: Box<dyn Write + Send>, tcp: TcpStream, client: bool) -> io::Result<(WsIn, WsOut)> {
+    let out = WsOut(Arc::new(Mutex::new(To { w, tcp: tcp.try_clone()?, masks: client, b: Vec::new() })));
+    Ok((WsIn { r, tcp, masked: !client, out: out.clone() }, out))
+}
 
 /// Answer the request whose head has been read; `key`: its `Sec-WebSocket-Key`.
-pub fn upgrade(mut s: BufReader<TcpStream>, key: &str, protocol: Option<&str>) -> io::Result<(WsIn, WsOut)> {
+pub fn upgrade(s: BufReader<TcpStream>, key: &str, protocol: Option<&str>) -> io::Result<(WsIn, WsOut)> {
+    let (w, tcp) = (s.get_ref().try_clone()?, s.get_ref().try_clone()?);
+    upgrade_on(Box::new(s), Box::new(w), tcp, key, protocol)
+}
+
+/// The same over something else than the bare socket, such as TLS; `tcp` lies under it.
+pub fn upgrade_on(r: Box<dyn BufRead + Send>, mut w: Box<dyn Write + Send>, tcp: TcpStream, key: &str, protocol: Option<&str>) -> io::Result<(WsIn, WsOut)> {
     let p = protocol.map(|p| format!("Sec-WebSocket-Protocol: {p}\r\n")).unwrap_or_default();
-    write!(s.get_mut(), "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n{p}\r\n", accept_key(key))?;
-    s.get_ref().set_read_timeout(None)?;
-    let out = WsOut(Arc::new(Mutex::new(s.get_ref().try_clone()?)));
-    Ok((WsIn(s, out.clone()), out))
+    w.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n{p}\r\n", accept_key(key)).as_bytes())?;
+    tcp.set_read_timeout(None)?;
+    halves(r, w, tcp, false)
+}
+
+/// The client's side: ask for `target` (path and query) at `host` over a connection that is there.
+pub fn connect_on(mut r: Box<dyn BufRead + Send>, mut w: Box<dyn Write + Send>, tcp: TcpStream, host: &str, target: &str, protocol: Option<&str>) -> io::Result<(WsIn, WsOut)> {
+    if [host, target, protocol.unwrap_or("")].iter().any(|s| s.contains(|c: char| c.is_ascii_control() || c == ' ')) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let key = b64(&random::<16>());
+    let p = protocol.map(|p| format!("Sec-WebSocket-Protocol: {p}\r\n")).unwrap_or_default();
+    w.write_all(format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{p}\r\n").as_bytes())?;
+    // (an answer has the form of a request: its status is where the path would be)
+    let h = crate::read_head(&mut r)?.ok_or(ErrorKind::UnexpectedEof)?;
+    if h.path != "101" || !h.header("upgrade").eq_ignore_ascii_case("websocket") || h.header("sec-websocket-accept") != accept_key(&key) || protocol.is_some_and(|p| h.header("sec-websocket-protocol") != p) {
+        return Err(io::Error::new(ErrorKind::ConnectionRefused, format!("no WebSocket there: {}", h.path)));
+    }
+    halves(r, w, tcp, true)
+}
+
+/// Eight bytes at a time; `d` begins with the first byte of the key.
+fn mask(d: &mut [u8], key: [u8; 4]) {
+    let k = u64::from_ne_bytes([key, key].concat().try_into().expect("8 bytes"));
+    let (all, rest) = d.as_chunks_mut::<8>();
+    all.iter_mut().for_each(|x| *x = (u64::from_ne_bytes(*x) ^ k).to_ne_bytes());
+    rest.iter_mut().zip(key.iter().cycle()).for_each(|(x, k)| *x ^= k);
 }
 
 impl WsOut {
     pub fn message(&self, op: u8, d: &[u8]) -> io::Result<()> {
-        let mut b = Vec::with_capacity(d.len() + 10);
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let To { w, masks, b, .. } = &mut *g;
+        let m = if *masks { 0x80 } else { 0 };
+        b.clear();
         b.push(0x80 | op);
         match d.len() {
-            n @ 0..=125 => b.push(n as u8),
+            n @ 0..=125 => b.push(m | n as u8),
             n @ 126..=0xffff => {
-                b.push(126);
+                b.push(m | 126);
                 b.extend((n as u16).to_be_bytes());
             }
             n => {
-                b.push(127);
+                b.push(m | 127);
                 b.extend((n as u64).to_be_bytes());
             }
         }
-        b.extend_from_slice(d);
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).write_all(&b)
+        if *masks {
+            let key = random();
+            b.extend(key);
+            let from = b.len();
+            b.extend_from_slice(d);
+            mask(&mut b[from..], key);
+        } else {
+            b.extend_from_slice(d);
+        }
+        w.write_all(b)
     }
 
     pub fn close(&self) {
         let _ = self.message(CLOSE, &[]);
-        let _ = self.0.lock().unwrap_or_else(|e| e.into_inner()).shutdown(Shutdown::Both);
+        let _ = self.0.lock().unwrap_or_else(|e| e.into_inner()).tcp.shutdown(Shutdown::Both);
     }
 }
 
 impl WsIn {
     /// To set how long it waits, or to end it from another thread.
     pub fn socket(&self) -> &TcpStream {
-        self.0.get_ref()
+        &self.tcp
     }
 
     /// The next message with its kind; None: closed.
@@ -64,7 +125,7 @@ impl WsIn {
             let (last, op, d) = self.frame(MAX - all.len() as u64)?;
             match op {
                 CLOSE => return Ok(None),
-                PING => self.1.message(PONG, &d)?,
+                PING => self.out.message(PONG, &d)?,
                 PONG => {}
                 _ => {
                     if op != 0 {
@@ -84,7 +145,7 @@ impl WsIn {
     }
 
     fn frame(&mut self, max: u64) -> io::Result<(bool, u8, Vec<u8>)> {
-        let r = &mut self.0;
+        let r = &mut self.r;
         let mut h = [0u8; 2];
         r.read_exact(&mut h)?;
         let n = match h[1] & 0x7f {
@@ -100,17 +161,20 @@ impl WsIn {
             }
             n => n as u64,
         };
-        // (a client masks what it sends: RFC 6455, 5.1)
-        if n > max || h[1] & 0x80 == 0 {
+        if n > max || (h[1] & 0x80 != 0) != self.masked {
             return Err(ErrorKind::InvalidData.into());
         }
         let mut key = [0u8; 4];
-        r.read_exact(&mut key)?;
+        if self.masked {
+            r.read_exact(&mut key)?;
+        }
         let mut d = Vec::with_capacity((n as usize).min(2 << 20));
         if r.take(n).read_to_end(&mut d)? as u64 != n {
             return Err(ErrorKind::UnexpectedEof.into());
         }
-        d.iter_mut().zip(key.iter().cycle()).for_each(|(x, k)| *x ^= k);
+        if self.masked {
+            mask(&mut d, key);
+        }
         Ok((h[0] & 0x80 != 0, h[0] & 0x0f, d))
     }
 }
