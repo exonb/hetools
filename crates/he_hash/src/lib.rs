@@ -6,6 +6,8 @@
 //! [`ShardInterner`] (feature `par`): dense ids for keys interned in parallel batches.
 pub mod fp;
 pub use fp::Fp;
+pub mod crc32c;
+pub use crc32c::crc32c;
 pub mod base64;
 pub use base64::{b64, unb64};
 pub mod md5;

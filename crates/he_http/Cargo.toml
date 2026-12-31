@@ -3,10 +3,10 @@ name = "he_http"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The part of HTTP/1.1 a small read-only server needs: GET (with one byte range) and POST, connections kept open, a thread per connection"
+description = "The part of HTTP/1.1 a small read-only server needs: GET (with one byte range) and POST, connections kept open, a thread per connection; WebSocket"
 
 [lints]
 workspace = true
 
 [dependencies]
-anyhow = { workspace = true }
+he_hash = { workspace = true }

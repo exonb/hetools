@@ -1,0 +1,12 @@
+[package]
+name = "he_crypt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The few primitives of an encrypted connection: X25519, ECDSA P-256, ChaCha20-Poly1305 (AVX2 when there), AES-128-GCM (AES-NI when there), HKDF, random bytes of the operating system, comparison in constant time. No third-party code"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_hash = { workspace = true }

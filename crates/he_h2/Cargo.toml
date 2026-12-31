@@ -1,0 +1,12 @@
+[package]
+name = "he_h2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The server's side of HTTP/2 (RFC 9113, 7541, 8441, 9218): a state machine without I/O, and a small blocking driver with a thread per request. No dependencies outside this workspace"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_http = { path = "../he_http" }

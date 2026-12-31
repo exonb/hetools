@@ -1,0 +1,14 @@
+[package]
+name = "he_quic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "QUIC version 1 (RFC 9000, 9001, 9002, 9221) without third-party code: a connection and an endpoint as state machines without I/O, and a blocking driver of many connections on one UDP socket"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_crypt = { workspace = true }
+he_hash = { workspace = true }
+he_tls = { path = "../he_tls" }

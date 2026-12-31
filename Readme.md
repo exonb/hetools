@@ -12,10 +12,17 @@ The base libraries of `hesjc` (no command line). Developed in collaboration with
 | crate | what |
 |---|---|
 | `he_hash` | fast fixed hash maps and sets (no random seed: the same order on every build and platform, wasm included) |
+| `he_crypt` | the few primitives of an encrypted connection: X25519, ECDSA P-256, ChaCha20-Poly1305 (AVX2 when there), AES-128-GCM (AES-NI when there), HKDF, random bytes of the operating system, comparison in constant time; no third-party code |
+| `he_tls` | TLS 1.3 without third-party code: the handshake as a state machine without I/O (also for QUIC), a server for browsers and a small client that knows its server by the hash of the certificate (no chain validation), self-signed certificates, PEM; a blocking stream whose halves work in two threads |
 | `he_csv` | CSV / TSV tables: RFC 4180 reading and writing |
 | `he_yml` | the YAML of the family's files, typed by `#[derive(Yml)]` |
 | `he_json` | JSON: a value tree, `json!`, records typed by `#[derive(Json)]` |
-| `he_http` | a small HTTP/1.1 server for programs that show or query their own data: GET (byte ranges) and POST, no dependencies, no TLS or authentication |
+| `he_http` | a small HTTP/1.1 server for programs that show or query their own data: GET (byte ranges), POST, WebSocket, no dependencies, no TLS or authentication |
+| `he_shm` | memory shared by two programs of one computer, opened with a ticket, gone with the last of them (Windows, Linux) |
+| `he_zmtp` | standard ZeroMQ (ZMTP 3.1; NULL, PLAIN, CURVE) without third-party code: the protocol without I/O, and sockets of all the usual kinds on blocking threads |
+| `he_h2` | the server's side of HTTP/2 (RFC 9113, HPACK, WebSocket over a stream, priorities): a state machine without I/O with bounds against abuse, and a small blocking driver with a thread per request; no third-party crate |
+| `he_quic` | QUIC version 1 (RFC 9000, 9001, 9002, 9221) without third-party code: a connection and an endpoint as state machines without I/O, server and client (migration, key update, Retry, datagrams, size probing; no 0-RTT), and a blocking driver of many connections on one UDP socket |
+| `he_h3` | the server's side of HTTP/3 (RFC 9114, QPACK without a dynamic table, WebSocket over a stream, priorities) and of WebTransport as browsers speak it (draft 02), over `he_quic`, with the handler interface of `he_h2`; no third-party crate |
 | `he_math` | special functions and continuous distributions (the module paths of statrs) |
 | `he_stats` | statistics without any genomic notion: distributions, optimisers, linear algebra, the formula / GLM / quasi-likelihood engine of the design models, position models |
 | `he_nbglm` | differential expression of a count matrix with a negative-binomial GLM (the published DESeq2 method, implemented independently) |

@@ -16,6 +16,7 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # distributions and special functions only: without nalgebra / rand (wasm)
 statrs = { version = "0.18", default-features = false }
 he_hash = { path = "crates/he_hash" }
+he_crypt = { path = "crates/he_crypt" }
 he_cli = { path = "crates/he_cli" }
 he_par = { path = "crates/he_par" }
 he_csv = { path = "crates/he_csv" }

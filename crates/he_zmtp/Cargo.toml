@@ -1,0 +1,12 @@
+[package]
+name = "he_zmtp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standard ZeroMQ (ZMTP 3.1) without third-party code: the protocol without I/O, and sockets of all the usual kinds on blocking threads; NULL, PLAIN and CURVE"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_crypt = { path = "../he_crypt" }

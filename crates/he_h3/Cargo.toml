@@ -1,0 +1,18 @@
+[package]
+name = "he_h3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The server's side of HTTP/3 (RFC 9114, 9204, 9220, 9218, 9297) with WebTransport, over the QUIC of this workspace, with the handler interface of he_h2. No dependencies outside this workspace"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_h2 = { path = "../he_h2" }
+he_http = { path = "../he_http" }
+he_quic = { path = "../he_quic" }
+he_tls = { path = "../he_tls" }
+
+[dev-dependencies]
+he_hash = { workspace = true }

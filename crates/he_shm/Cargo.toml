@@ -1,0 +1,12 @@
+[package]
+name = "he_shm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Memory shared by two programs of one computer: made by one, opened by the other with a ticket, gone with the last of them"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_crypt = { path = "../he_crypt" }

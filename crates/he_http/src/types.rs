@@ -12,6 +12,15 @@ pub struct Rules {
     pub body_max: u64,
 }
 
+/// A request up to its body; path and query are decoded, the names of the headers in small letters.
+#[derive(Clone, Debug, Default)]
+pub struct Head {
+    pub method: String,
+    pub path: String,
+    pub query: BTreeMap<String, String>,
+    pub headers: BTreeMap<String, String>,
+}
+
 /// A request: the path and its query, decoded; the range asked for; the body of a POST.
 #[derive(Clone, Debug, Default)]
 pub struct Request {
