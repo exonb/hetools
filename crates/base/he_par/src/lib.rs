@@ -28,7 +28,7 @@ pub mod prelude {
     pub use crate::iter::{IntoPar, Par, ParSlice};
 }
 
-pub use pool::{available_mem, peak_rss, reset_stages, stages};
+pub use pool::{available_mem, peak_rss, reset_stages, rss, stages};
 pub use types::{Budget, Grant, Group, Lane, Ordered, Pool, Scope, Serial, Stat, StageOf, HIGH, JOIN, LANES, LOW, NORMAL, ORDER, SOURCE};
 
 use std::sync::OnceLock;

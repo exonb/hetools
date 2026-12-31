@@ -811,19 +811,43 @@ fn gib(b: u64) -> String {
     format!("{:.2} GiB", b as f64 / (1u64 << 30) as f64)
 }
 
-/// the process's peak resident memory (Linux: VmHWM of /proc/self/status; macOS: getrusage)
+/// the process's peak resident memory (`rss`)
 pub fn peak_rss() -> Option<u64> {
-    #[cfg(target_os = "macos")]
-    return mac::peak_rss();
-    #[cfg(not(target_os = "macos"))]
-    proc_peak_rss()
+    rss().map(|x| x.1)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn proc_peak_rss() -> Option<u64> {
-    let s = std::fs::read_to_string("/proc/self/status").ok()?;
-    let l = s.lines().find(|l| l.starts_with("VmHWM:"))?;
-    l.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb * 1024)
+/// The process's resident memory in bytes, now and at its peak (Linux: /proc/self/status; Windows: the working set; macOS: the
+/// peak for both).
+pub fn rss() -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Counters {
+            size: u32,
+            faults: u32,
+            peak_ws: usize,
+            ws: usize,
+            rest: [usize; 6],
+        }
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn K32GetProcessMemoryInfo(process: isize, c: *mut Counters, size: u32) -> i32;
+        }
+        let n = std::mem::size_of::<Counters>() as u32;
+        let mut c = Counters { size: n, ..Default::default() };
+        // SAFETY: plain FFI calls; the struct has the layout of PROCESS_MEMORY_COUNTERS and is given with its size.
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, n) };
+        return (ok != 0).then_some((c.ws as u64, c.peak_ws as u64));
+    }
+    #[cfg(target_os = "macos")]
+    return mac::peak_rss().map(|x| (x, x));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let s = std::fs::read_to_string("/proc/self/status").ok()?;
+        let kb = |k: &str| s.lines().find(|l| l.starts_with(k))?.split_whitespace().nth(1)?.parse::<u64>().ok().map(|x| x * 1024);
+        Some((kb("VmRSS:")?, kb("VmHWM:")?))
+    }
 }
 
 #[cfg(target_os = "macos")]
