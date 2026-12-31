@@ -1,0 +1,9 @@
+[package]
+name = "he_cloud"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A directory whose files are fetched when they are opened, with what Windows has for that (Cloud Files), without third-party code"
+
+[lints]
+workspace = true

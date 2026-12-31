@@ -80,6 +80,10 @@ name = "he_cli"
 version = "0.1.0"
 
 [[package]]
+name = "he_cloud"
+version = "0.1.0"
+
+[[package]]
 name = "he_crypt"
 version = "0.1.0"
 dependencies = [
