@@ -81,6 +81,11 @@ pub fn null_used(test: &str, rank: usize, why: &str) -> Finding {
     Finding { stage: "test", scope: Scope::Test(test.into()), check: "null", value: rank as f64, limit: f64::NAN, level, note: why.into() }
 }
 
+/// The second layer (`fusion_cluster`) is on, but it cannot read the test (`why`): the test has no rows of it.
+pub fn layer_not_run(test: &str, why: &str) -> Finding {
+    Finding { stage: "test", scope: Scope::Test(test.into()), check: "cluster_layer", value: f64::NAN, limit: f64::NAN, level: Level::Warn, note: format!("no cluster table for this test: {why}; its other results are not affected") }
+}
+
 /// Whether a test's units are ranked and called by the clfdr (given their own behaviour under the permutations) or fall back to the
 /// lfdr: `sets` permutations of the `least` it needs, `kept` = the part of the real difference the permuted groups keep (NaN: not
 /// known, a model test), at most `most`; `even`: the permutations pass; `taken_out`: a permuted test is read with the real one taken

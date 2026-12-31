@@ -116,7 +116,7 @@ pub fn summarize(name: &str, fams: &[Family], call: Call) -> MethodPlaces {
             let (s, c) = call.of(u, f.post);
             let x = Real { p: u.p, q: u.q, lfdr: s, dpsi: u.pct, called: c };
             let e = best.entry(u.place).or_insert(x);
-            // a called unit beats one that is not; among called ones the largest |dpsi_pct|, else the smallest score
+            // a called unit beats one that is not; among called ones the largest |oc|, else the smallest score
             let better = (c && !e.called) || (c == e.called && if c { u.pct.abs() > e.dpsi.abs() } else { s < e.lfdr || !e.lfdr.is_finite() });
             if better {
                 *e = x;
