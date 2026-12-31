@@ -58,7 +58,7 @@ fn tls() -> Arc<Server> {
 }
 
 fn client() -> Client {
-    Client { pins: vec![tls().identity.fingerprint()], server_name: Some("localhost".into()), alpn: vec![b"test".to_vec()] }
+    Client { pins: vec![tls().identity.fingerprint()], any: false, server_name: Some("localhost".into()), alpn: vec![b"test".to_vec()] }
 }
 
 fn addr(s: &str) -> SocketAddr {

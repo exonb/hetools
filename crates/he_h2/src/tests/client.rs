@@ -297,7 +297,7 @@ fn pair_tls(lim: Limits, h: impl Fn(Ask, Body, Reply) + Send + Sync + 'static) -
         let (r, w) = Stream::accept(s, &server)?.split();
         serve(r, w, lim, h)
     });
-    let c = Stream::connect(c, &he_tls::Client { pins, server_name: None, alpn: vec![b"h2".to_vec()] }).unwrap();
+    let c = Stream::connect(c, &he_tls::Client { pins, any: false, server_name: None, alpn: vec![b"h2".to_vec()] }).unwrap();
     assert_eq!(c.info().alpn.as_deref(), Some(&b"h2"[..]));
     let (r, w) = c.split();
     (Client::new(r, w, lim).unwrap(), t)

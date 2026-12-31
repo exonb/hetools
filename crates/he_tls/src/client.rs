@@ -7,6 +7,9 @@ use crate::types::*;
 use crate::wire::{all, frame, put, Wire};
 use he_crypt::{p256_verify, random, same, Secret};
 
+/// ECDSA, RSA-PSS, Ed25519, and for the certificates above the first RSA as it was
+const ANY_SIGNATURE: [u16; 10] = [ECDSA_P256_SHA256, 0x0804, 0x0805, 0x0806, 0x0503, 0x0603, 0x0807, 0x0401, 0x0501, 0x0601];
+
 type Result<T> = std::result::Result<T, Alert>;
 
 /// Before the ServerHello.
@@ -63,7 +66,9 @@ impl Start {
         }
         put_extension(o, ext::SUPPORTED_VERSIONS, |o| frame::<1>(o, |o| put(o, TLS13)));
         put_extension(o, ext::SUPPORTED_GROUPS, |o| frame::<2>(o, |o| put(o, X25519)));
-        put_extension(o, ext::SIGNATURE_ALGORITHMS, |o| frame::<2>(o, |o| put(o, ECDSA_P256_SHA256)));
+        put_extension(o, ext::SIGNATURE_ALGORITHMS, |o| {
+            frame::<2>(o, |o| if self.client.any { ANY_SIGNATURE.iter().for_each(|s| put(o, *s)) } else { put(o, ECDSA_P256_SHA256) })
+        });
         put_extension(o, ext::KEY_SHARE, |o| {
             frame::<2>(o, |o| {
                 if self.shares {
@@ -197,6 +202,10 @@ pub(crate) fn certificate(c: &mut Core, a: Agreed, m: &[u8]) -> Result<State> {
         return Err(Alert::UNSUPPORTED_EXTENSION);
     }
     let first = list.first().ok_or(Alert::DECODE_ERROR)?.0;
+    if a.client.any {
+        c.hash.update(m);
+        return Ok(State::CertificateVerify(a, [0; 65]));
+    }
     if !a.client.pins.contains(&fingerprint(first)) {
         return Err(Alert::CERTIFICATE_UNKNOWN);
     }
@@ -209,6 +218,10 @@ pub(crate) fn verify(c: &mut Core, a: Agreed, key: &[u8; 65], m: &[u8]) -> Resul
     let mut w = Wire(&m[4..]);
     let (scheme, signature) = (w.u16()?, w.framed::<2>()?);
     w.end()?;
+    if a.client.any {
+        c.hash.update(m);
+        return Ok(State::ServerFinished(a));
+    }
     if scheme != ECDSA_P256_SHA256 {
         return Err(Alert::ILLEGAL_PARAMETER);
     }

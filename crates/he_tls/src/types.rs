@@ -146,11 +146,14 @@ pub struct Server {
     pub alpn: Vec<Vec<u8>>,
 }
 
-/// What a client needs to know. It accepts the certificates of `pins` and looks at nothing else in them.
+/// What a client needs to know. It accepts the certificates of `pins` and looks at nothing else in them, or any at all.
 #[derive(Clone, Default)]
 pub struct Client {
     /// The SHA-256 of each certificate that is accepted, see [`crate::fingerprint`].
     pub pins: Vec<[u8; 32]>,
+    /// Take whatever certificate there is, of any kind, and prove nothing by it: anybody on the way can pretend to be the server. Only for
+    /// what is protected by itself, and has to pass where nothing but TLS does.
+    pub any: bool,
     /// Sent to the server, which may choose by it; not compared with the certificate.
     pub server_name: Option<String>,
     pub alpn: Vec<Vec<u8>>,

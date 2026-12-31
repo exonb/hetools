@@ -53,7 +53,7 @@ fn server() -> Arc<Server> {
 }
 
 fn client() -> Client {
-    Client { pins: vec![server().identity.fingerprint()], server_name: Some("LocalHost".into()), alpn: vec![b"http/1.1".to_vec()] }
+    Client { pins: vec![server().identity.fingerprint()], any: false, server_name: Some("LocalHost".into()), alpn: vec![b"http/1.1".to_vec()] }
 }
 
 /// One side of a connection in memory.

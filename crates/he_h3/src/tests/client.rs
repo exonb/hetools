@@ -6,7 +6,7 @@ use std::sync::mpsc::{channel, Receiver as Rx};
 use std::time::Instant;
 
 fn trust() -> he_tls::Client {
-    he_tls::Client { pins: vec![tls().identity.fingerprint()], server_name: Some("localhost".into()), alpn: vec![ALPN.to_vec()] }
+    he_tls::Client { pins: vec![tls().identity.fingerprint()], any: false, server_name: Some("localhost".into()), alpn: vec![ALPN.to_vec()] }
 }
 
 fn call(server: &Server, lim: Limits) -> Client {
