@@ -1,5 +1,5 @@
 //! Reading files and streams: gzip or plain, told by the content. Members that state their size (BGZF, he_zip's own) are
-//! inflated in parallel; other gzip input streams through the backend.
+//! inflated in parallel; other gzip input is decoded as it comes.
 use crate::backend::gz_stream;
 use crate::chunks::{self, Chunk, Chunks};
 use crate::member::{self, PART};
@@ -38,7 +38,7 @@ pub fn reader<'a, R: Read + Send + 'a>(r: R) -> io::Result<Reader<'a>> {
 
 fn of<'a, R: Read + Send + 'a>(mut b: BufReader<R>) -> Reader<'a> {
     let gz = b.fill_buf().is_ok_and(|h| h.starts_with(&[0x1f, 0x8b]));
-    Reader(if gz { Box::new(BufReader::with_capacity(BUF, gz_stream(b))) } else { Box::new(b) })
+    Reader(if gz { gz_stream(b) } else { Box::new(b) })
 }
 
 /// Parallel chunks read as one stream.

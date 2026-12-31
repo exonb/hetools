@@ -1,9 +1,9 @@
-//! Compression for every project. Callers see this interface only: the backend (zlib-rs today) and any parallel work stay
+//! Compression for every project. Callers see this interface only: the codec (our own) and any parallel work stay
 //! inside, so either can change without touching a caller.
 //!
 //! Defaults first: every function has a plain form with the default level; the `_with` forms take a [`Level`].
 //!
-//! - memory: [`gzip`] / [`gunzip`], [`bgzf`], [`zlib`] / [`unzlib`], [`deflate`] / [`inflate`] (raw), [`crc32`]
+//! - memory: [`gzip`] / [`gunzip`], [`bgzf`], [`zlib`] / [`unzlib`], [`deflate`] / [`inflate`] / [`inflate_at`] (raw), [`crc32`]
 //! - files and streams: [`open`] / [`reader`] read gzip (one member or many; a stream of complete members is complete, a BGZF
 //!   end-of-file marker is not required) or plain bytes, found by the content;
 //!   [`whole`] gives a whole file as one slice (plain: memory-mapped; gzip: inflated);
@@ -24,15 +24,22 @@
 mod backend;
 pub mod bzip2;
 mod chunks;
+#[cfg(test)]
+mod codec_tests;
 mod copy;
+mod deflate;
 mod huffman;
+mod inflate;
 pub mod lz4;
 pub mod lzma;
 mod mem;
 mod member;
+mod parse;
 mod read;
 #[cfg(test)]
 mod samples;
+mod stats;
+mod sum;
 mod tree;
 mod write;
 mod xxh;

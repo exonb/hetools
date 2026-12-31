@@ -93,11 +93,25 @@ pub(crate) fn read(r: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<Option<Si
     if total < 12 + xlen + 8 {
         return Err(bad("gzip: invalid member size"));
     }
-    buf.resize(at + total, 0);
-    r.read_exact(&mut buf[at + 12 + xlen..]).map_err(|_| bad("gzip: truncated member"))?;
+    let left = total - 12 - xlen;
+    if left <= 1 << 20 {
+        buf.resize(at + total, 0);
+        r.read_exact(&mut buf[at + 12 + xlen..]).map_err(|_| bad("gzip: truncated member"))?;
+    } else if r.by_ref().take(left as u64).read_to_end(buf)? < left {
+        // (memory for what is there, not for what a damaged header states)
+        return Err(bad("gzip: truncated member"));
+    }
     let m = &buf[at..];
     let isize = u32::from_le_bytes(m[total - 4..].try_into().unwrap()) as usize;
+    if !possible(total, isize) {
+        return Err(bad("gzip: invalid member size"));
+    }
     Ok(Some(Sized { at, len: total, isize, bgzf }))
+}
+
+/// Whether a member of `len` bytes can hold `isize`: deflate makes 258 bytes of two bits at the best.
+pub(crate) fn possible(len: usize, isize: usize) -> bool {
+    isize / 1032 <= len
 }
 
 fn read_full(r: &mut impl Read, b: &mut [u8]) -> io::Result<usize> {

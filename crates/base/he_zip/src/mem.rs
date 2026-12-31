@@ -1,9 +1,9 @@
 //! Whole buffers in memory. Above `PART` bytes the work is split into parts of a fixed size, done in parallel: gzip as members,
 //! zlib / raw deflate as one stream whose parts end with a sync flush. The bytes do not depend on the threads.
-use crate::backend::{deflate_part, raw_stream, zlib_stream};
+use crate::backend::{adler32, decode, deflate_part, Kind};
 use crate::member::{self, level, Sized, PART};
 use crate::Level;
-use std::io::{self, Read};
+use std::io;
 
 pub fn gzip(raw: &[u8]) -> Vec<u8> {
     gzip_with(raw, Level::Default)
@@ -38,7 +38,7 @@ pub fn gunzip(z: &[u8]) -> io::Result<Vec<u8>> {
             });
             Ok(parts.into_iter().collect::<io::Result<Vec<_>>>()?.concat())
         }
-        _ => decode(crate::backend::gz_stream(z), z.len() * 4),
+        _ => Ok(decode(Kind::Gzip, z)?.0),
     }
 }
 
@@ -52,6 +52,9 @@ fn sized(z: &[u8]) -> Option<Vec<Sized>> {
             return None;
         }
         let isize = u32::from_le_bytes(z[o + len - 4..o + len].try_into().unwrap()) as usize;
+        if !member::possible(len, isize) {
+            return None;
+        }
         ms.push(Sized { at: o, len, isize, bgzf });
         o += len;
     }
@@ -75,7 +78,7 @@ pub fn zlib_with(raw: &[u8], l: Level) -> Vec<u8> {
     out
 }
 pub fn unzlib(z: &[u8]) -> io::Result<Vec<u8>> {
-    decode(zlib_stream(z), z.len() * 4)
+    Ok(decode(Kind::Zlib, z)?.0)
 }
 
 /// raw deflate (no header, no checksum)
@@ -95,35 +98,14 @@ pub fn deflate_with(raw: &[u8], l: Level) -> Vec<u8> {
     he_par::map_range(n, part).concat()
 }
 pub fn inflate(z: &[u8]) -> io::Result<Vec<u8>> {
-    decode(raw_stream(z), z.len() * 4)
+    Ok(inflate_at(z)?.0)
 }
-/// The raw deflate stream at the start of `z`, and the bytes it takes there (streams stored one after the other).
+/// The raw deflate stream at the start of `z`, inflated, and the bytes of `z` that it takes.
 pub fn inflate_at(z: &[u8]) -> io::Result<(Vec<u8>, usize)> {
-    let mut r = z;
-    let v = decode(raw_stream(&mut r), z.len() * 2)?;
-    Ok((v, z.len() - r.len()))
+    decode(Kind::Raw, z)
 }
 
 /// CRC-32 (gzip's)
 pub fn crc32(b: &[u8]) -> u32 {
     crate::backend::crc32(b)
-}
-
-fn decode(mut d: impl Read, hint: usize) -> io::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(hint);
-    d.read_to_end(&mut out)?;
-    Ok(out)
-}
-
-fn adler32(b: &[u8]) -> u32 {
-    let (mut a, mut s) = (1u32, 0u32);
-    for c in b.chunks(5552) {
-        for &x in c {
-            a += x as u32;
-            s += a;
-        }
-        a %= 65521;
-        s %= 65521;
-    }
-    (s << 16) | a
 }
