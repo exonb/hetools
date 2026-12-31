@@ -18,6 +18,8 @@
 //! ignored, an error under the container's `#[rec(strict)]`; fields written in order, `None` left out) or an enum of unit variants
 //! (by name).
 //!
+//! `#[derive(Json)]`: `he_json`'s `ToJson` + `FromJson`, with the same attributes and rules (`None` is written as null).
+//!
 //! The input is parsed from the token stream directly: attributes, visibility, generics (lifetimes, types, consts, defaults, a
 //! `where` clause) and the fields or variants; types are copied as they are written.
 use proc_macro::{Delimiter, Group, Spacing, TokenStream, TokenTree};
@@ -39,6 +41,16 @@ pub fn derive_bin(input: TokenStream) -> TokenStream {
 pub fn derive_yml(input: TokenStream) -> TokenStream {
     let code = match parse(input) {
         Ok(item) => gen_yml(&item),
+        Err(m) => format!("::core::compile_error!({m:?});"),
+    };
+    code.parse().expect("he_rec_derive: generated code parses")
+}
+
+/// he_json's `ToJson` / `FromJson`: messages and state files.
+#[proc_macro_derive(Json, attributes(rec))]
+pub fn derive_json(input: TokenStream) -> TokenStream {
+    let code = match parse(input) {
+        Ok(item) => gen_json(&item),
         Err(m) => format!("::core::compile_error!({m:?});"),
     };
     code.parse().expect("he_rec_derive: generated code parses")
@@ -473,6 +485,58 @@ fn gen_yml(item: &Item) -> String {
             s,
             "{} {{ #[allow(unused_variables, unused_mut)] fn from_yml(v: &{Y}::Value, at: &{Y}::Path<'_>) -> {Y}::Result<Self> {{ {from} }} }}",
             head_in(item, "he_yml", "FromYml", "FromYml")
+        );
+    }
+    s
+}
+
+// ------------------------------------------------------------------------------------------------ json
+
+fn gen_json(item: &Item) -> String {
+    const J: &str = "::he_json";
+    let n = &item.name;
+    let read = !item.params.iter().any(|p| matches!(p.kind, Kind::Life));
+    let (to, from) = match &item.body {
+        Body::Struct(fields) => {
+            let live: Vec<&Field> = fields.iter().filter(|f| !f.skip).collect();
+            let keys: String = live.iter().map(|f| format!("{:?},", f.name)).collect();
+            let puts: String = live.iter().map(|f| format!("m.insert({:?}, {J}::ToJson::to_json(&self.{}));", f.name, f.ident)).collect();
+            let to = format!("let mut m = {J}::Map::with_capacity({}); {puts} {J}::Value::Object(m)", live.len());
+            let gets: String = live
+                .iter()
+                .map(|f| {
+                    let none = if f.required { format!("return ::core::result::Result::Err({J}::__private::missing({:?}))", f.name) } else { "{}".into() };
+                    format!(
+                        "match m.get_mut({k:?}) {{ ::core::option::Option::Some(x) => d.{} = {J}::FromJson::from_json(x.take()).map_err(|e| e.under({k:?}))?, \
+                         ::core::option::Option::None => {none} }}",
+                        f.ident,
+                        k = f.name
+                    )
+                })
+                .collect();
+            let strict = if item.strict { format!("{J}::__private::strict(&m, &[{keys}])?;") } else { String::new() };
+            let from = format!(
+                "let mut m = {J}::__private::object(v)?; {strict} \
+                 let mut d: Self = ::core::default::Default::default(); {gets} ::core::result::Result::Ok(d)"
+            );
+            (to, from)
+        }
+        Body::Enum(vars) => {
+            let keys: String = vars.iter().map(|v| format!("{:?},", v.name)).collect();
+            let names: String = vars.iter().map(|v| format!("{n}::{} => {:?},", v.ident, v.name)).collect();
+            let to = format!("{J}::Value::String(::std::string::String::from(match self {{ {names} }}))");
+            let arms: String = vars.iter().map(|v| format!("{:?} => ::core::result::Result::Ok({n}::{}),", v.name, v.ident)).collect();
+            let from = format!("let x = {J}::__private::name(v)?; match x.as_str() {{ {arms} x => ::core::result::Result::Err({J}::__private::variant(x, &[{keys}])) }}");
+            (to, from)
+        }
+    };
+    let mut s = String::new();
+    let _ = write!(s, "{} {{ #[allow(unused_mut)] fn to_json(&self) -> {J}::Value {{ {to} }} }}", head_in(item, "he_json", "ToJson", "ToJson"));
+    if read {
+        let _ = write!(
+            s,
+            "{} {{ #[allow(unused_variables, unused_mut)] fn from_json(v: {J}::Value) -> {J}::Result<Self> {{ {from} }} }}",
+            head_in(item, "he_json", "FromJson", "FromJson")
         );
     }
     s

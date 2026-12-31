@@ -194,6 +194,13 @@ name = "he_iv"
 version = "0.1.0"
 
 [[package]]
+name = "he_json"
+version = "0.1.0"
+dependencies = [
+ "he_rec_derive",
+]
+
+[[package]]
 name = "he_math"
 version = "0.1.0"
 dependencies = [

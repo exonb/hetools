@@ -14,6 +14,7 @@ The base libraries of `hesjc` (no command line). Developed in collaboration with
 | `he_hash` | fast fixed hash maps and sets (no random seed: the same order on every build and platform, wasm included) |
 | `he_csv` | CSV / TSV tables: RFC 4180 reading and writing |
 | `he_yml` | the YAML of the family's files, typed by `#[derive(Yml)]` |
+| `he_json` | JSON: a value tree, `json!`, records typed by `#[derive(Json)]` |
 | `he_http` | a small HTTP/1.1 server for programs that show or query their own data: GET (byte ranges) and POST, no dependencies, no TLS or authentication |
 | `he_math` | special functions and continuous distributions (the module paths of statrs) |
 | `he_stats` | statistics without any genomic notion: distributions, optimisers, linear algebra, the formula / GLM / quasi-likelihood engine of the design models, position models |

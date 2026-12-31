@@ -1,0 +1,12 @@
+[package]
+name = "he_json"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "JSON: a value tree with keys in order, the `json!` macro, reading and writing, typed records by #[derive(Json)]"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_rec_derive = { workspace = true }
