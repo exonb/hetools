@@ -23,7 +23,7 @@ pub use he_h2::{Ask, Priority};
 pub use client::{Client, Pending, Response};
 pub use serve::{Reply, Server};
 pub use session::{RecvStream, SendStream, Session};
-pub use shared::{Body, Out};
+pub use shared::{Body, Line, Out};
 pub use types::Limits;
 
 /// The name of the protocol in the handshake of TLS.

@@ -7,7 +7,7 @@ use he_h2::{Ask, Denied};
 use he_quic::{App, Broken, Conn, End, Event, Guard, Link, Socket, Wakes};
 use std::io::{self, BufRead, Error, ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// bytes that a body takes over at once
@@ -122,6 +122,23 @@ impl Body {
 
     pub(crate) fn hold(&self) -> &Arc<Hold> {
         &self.hold
+    }
+
+    pub fn line(&self) -> Line {
+        Line(Arc::downgrade(&self.hold.link))
+    }
+}
+
+/// The connection that a request came over, to cut it from any thread, also while others wait for something on it.
+#[derive(Clone)]
+pub struct Line(Weak<Link<Site>>);
+
+impl Line {
+    /// Closes the connection at once: all that waits on it gets an error.
+    pub fn close(&self) {
+        if let Some(l) = self.0.upgrade() {
+            with(&mut l.lock(), |h, c| h.fail(c, code::NO_ERROR, ""));
+        }
     }
 }
 
