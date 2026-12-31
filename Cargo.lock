@@ -286,6 +286,7 @@ dependencies = [
  "he_crypt",
  "he_hash",
  "he_tls",
+ "he_udp",
 ]
 
 [[package]]
@@ -396,6 +397,10 @@ dependencies = [
  "he_yml",
  "he_zip",
 ]
+
+[[package]]
+name = "he_udp"
+version = "0.1.0"
 
 [[package]]
 name = "he_yml"

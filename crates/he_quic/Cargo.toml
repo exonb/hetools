@@ -12,3 +12,4 @@ workspace = true
 he_crypt = { workspace = true }
 he_hash = { workspace = true }
 he_tls = { path = "../he_tls" }
+he_udp = { path = "../he_udp" }

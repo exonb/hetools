@@ -152,7 +152,7 @@ fn speed() {
 /// Many at once and one by one, for both families: the same datagrams come out.
 #[test]
 fn batches() {
-    use crate::socket::Udp;
+    use he_udp::Udp;
     for any in ["127.0.0.1:0", "[::1]:0"] {
         let Ok(b) = UdpSocket::bind(any) else { continue };
         b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();

@@ -1,0 +1,9 @@
+[package]
+name = "he_udp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "What the standard library does not offer for a UDP socket: many datagrams in one call of the system, larger buffers, no fragments"
+
+[lints]
+workspace = true

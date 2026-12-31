@@ -2,7 +2,7 @@
 use crate::conn::Conn;
 use crate::endpoint::{Endpoint, Route};
 use crate::packet::LONG;
-use crate::socket::{Udp, MANY, MOST};
+use he_udp::{Udp, MANY, MOST};
 use crate::types::{Config, Event, CID};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};

@@ -22,7 +22,6 @@ mod ranges;
 mod receive;
 mod recovery;
 mod send;
-mod socket;
 mod streams;
 #[cfg(test)]
 mod tests;
