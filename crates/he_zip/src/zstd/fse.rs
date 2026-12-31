@@ -170,16 +170,16 @@ impl Shares {
         let size = 1usize << self.log;
         let mut t = [0u8; 1 << MAX_LOG];
         let mut top = size;
-        for s in 0..self.n {
-            if self.of[s] < 0 {
+        for (s, &f) in self.of.iter().enumerate().take(self.n) {
+            if f < 0 {
                 top -= 1;
                 t[top] = s as u8;
             }
         }
         let step = (size >> 1) + (size >> 3) + 3;
         let mut p = 0;
-        for s in 0..self.n {
-            for _ in 0..self.of[s] {
+        for (s, &f) in self.of.iter().enumerate().take(self.n) {
+            for _ in 0..f {
                 t[p] = s as u8;
                 loop {
                     p = (p + step) & (size - 1);

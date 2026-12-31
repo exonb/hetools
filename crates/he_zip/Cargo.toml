@@ -14,3 +14,4 @@ flate2 = { workspace = true }
 zlib-rs = { version = "0.6", features = ["std"] }
 he_par = { workspace = true }
 he_block = { workspace = true }
+he_hash = { workspace = true }

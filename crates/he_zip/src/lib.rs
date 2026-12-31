@@ -14,7 +14,8 @@
 //!   members inflated in parallel, for callers that parse the bytes themselves (BAM records).
 //!
 //! - other formats, each a module with `compress`, `compress_with`, `decompress`, `decompress_max` (for untrusted input) and
-//!   `decompress_to` (into a buffer used again) for buffers in memory: [`lz4`], [`zstd`].
+//!   `decompress_to` (into a buffer used again) for buffers in memory: [`lz4`], [`zstd`], [`xz`],
+//!   [`lzma`] (with the bare LZMA and LZMA2 streams for containers).
 //!
 //! Gzip output is standard (any gunzip reads it): members of 4 MiB raw bytes, compressed in parallel, each stating its size in its
 //! header (FEXTRA subfield `HZ`), so he_zip reads its own files in parallel too. Large buffers are split the same way. The bytes
@@ -24,6 +25,7 @@ mod backend;
 mod chunks;
 mod copy;
 pub mod lz4;
+pub mod lzma;
 mod mem;
 mod member;
 mod read;
@@ -32,6 +34,7 @@ mod samples;
 mod tree;
 mod write;
 mod xxh;
+pub mod xz;
 pub mod zstd;
 
 pub use chunks::{chunks, chunks_to, chunks_with, Chunk, Chunks};

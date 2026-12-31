@@ -415,6 +415,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "he_block",
+ "he_hash",
  "he_par",
  "zlib-rs",
 ]
