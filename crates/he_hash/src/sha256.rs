@@ -35,15 +35,11 @@ impl Sha256 {
             if self.n < 64 {
                 return;
             }
-            let b = self.buf;
-            self.block(&b);
+            blocks(&mut self.h, &self.buf);
             self.n = 0;
         }
-        let mut c = d.chunks_exact(64);
-        for b in &mut c {
-            self.block(b.try_into().unwrap());
-        }
-        let r = c.remainder();
+        let (whole, r) = d.split_at(d.len() / 64 * 64);
+        blocks(&mut self.h, whole);
         self.buf[..r.len()].copy_from_slice(r);
         self.n = r.len();
     }
@@ -61,29 +57,74 @@ impl Sha256 {
         }
         o
     }
+}
 
-    fn block(&mut self, b: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
+/// Whole blocks of 64 bytes.
+fn blocks(h: &mut [u32; 8], d: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("sha") && is_x86_feature_detected!("sse4.1") && is_x86_feature_detected!("ssse3") {
+        // SAFETY: the processor has these instructions
+        return unsafe { x86::blocks(h, d) };
+    }
+    d.as_chunks::<64>().0.iter().for_each(|b| block(h, b));
+}
+
+fn block(state: &mut [u32; 8], b: &[u8]) {
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+    let [mut a, mut b_, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ (!e & g);
+        let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b_) ^ (a & c) ^ (b_ & c);
+        let t2 = s0.wrapping_add(maj);
+        (h, g, f, e, d, c, b_, a) = (g, f, e, d.wrapping_add(t1), c, b_, a, t1.wrapping_add(t2));
+    }
+    for (x, y) in state.iter_mut().zip([a, b_, c, d, e, f, g, h]) {
+        *x = x.wrapping_add(y);
+    }
+}
+
+/// The instructions of the processor for it (about five times as fast).
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::K;
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "sha,sse4.1,ssse3")]
+    pub fn blocks(h: &mut [u32; 8], d: &[u8]) {
+        let load = |p: *const u8| unsafe { _mm_loadu_si128(p.cast()) };
+        let swap = _mm_set_epi64x(0x0c0d0e0f_08090a0b, 0x04050607_00010203);
+        // (the instructions want the state as ABEF and CDGH)
+        // SAFETY: `h` has 32 bytes
+        let (abcd, efgh) = (_mm_shuffle_epi32::<0xb1>(load(h.as_ptr().cast())), _mm_shuffle_epi32::<0x1b>(load(unsafe { h.as_ptr().add(4) }.cast())));
+        let (mut x, mut y) = (_mm_alignr_epi8::<8>(abcd, efgh), _mm_blend_epi16::<0xf0>(efgh, abcd));
+        for b in d.as_chunks::<64>().0 {
+            let (x0, y0) = (x, y);
+            let mut w = [0, 16, 32, 48].map(|i| _mm_shuffle_epi8(load(b[i..i + 16].as_ptr()), swap));
+            for i in 0..16 {
+                let k = _mm_add_epi32(w[i % 4], load(K[4 * i..4 * i + 4].as_ptr().cast()));
+                y = _mm_sha256rnds2_epu32(y, x, k);
+                x = _mm_sha256rnds2_epu32(x, y, _mm_shuffle_epi32::<0x0e>(k));
+                let [a, b, c, d] = [0, 1, 2, 3].map(|j| w[(i + j) % 4]);
+                w[i % 4] = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(a, b), _mm_alignr_epi8::<4>(d, c)), d);
+            }
+            (x, y) = (_mm_add_epi32(x, x0), _mm_add_epi32(y, y0));
         }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b_, mut c, mut d, mut e, mut f, mut g, mut h] = self.h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b_) ^ (a & c) ^ (b_ & c);
-            let t2 = s0.wrapping_add(maj);
-            (h, g, f, e, d, c, b_, a) = (g, f, e, d.wrapping_add(t1), c, b_, a, t1.wrapping_add(t2));
-        }
-        for (x, y) in self.h.iter_mut().zip([a, b_, c, d, e, f, g, h]) {
-            *x = x.wrapping_add(y);
+        let (x, y) = (_mm_shuffle_epi32::<0x1b>(x), _mm_shuffle_epi32::<0xb1>(y));
+        // SAFETY: `h` has 32 bytes
+        unsafe {
+            _mm_storeu_si128(h.as_mut_ptr().cast(), _mm_blend_epi16::<0xf0>(x, y));
+            _mm_storeu_si128(h.as_mut_ptr().add(4).cast(), _mm_alignr_epi8::<8>(y, x));
         }
     }
 }
@@ -129,6 +170,14 @@ mod tests {
     use super::*;
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+    #[test]
+    fn both_ways() {
+        let d: Vec<u8> = (0..64 * 9u32).map(|i| (i * i / 7) as u8).collect();
+        let (mut a, mut b) = (Sha256::default().h, Sha256::default().h);
+        blocks(&mut a, &d);
+        d.chunks_exact(64).for_each(|x| block(&mut b, x));
+        assert_eq!(a, b);
     }
     #[test]
     fn vectors() {
