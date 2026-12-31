@@ -44,14 +44,15 @@ impl Tree {
         let first = found.len();
         let mut best = 1;
         let here = u32_at(raw, p);
+        let stop = end.min(p + self.nice);
         for (head, bits, min) in [(&mut self.head2, 16, 2), (&mut self.head3, BITS3, 3)] {
             if head.is_empty() {
                 continue;
             }
             let h = ((here << (32 - 8 * min as u32)).wrapping_mul(MUL) >> (32 - bits)) as usize;
             let a = std::mem::replace(&mut head[h], p as u32 + 1) as usize;
-            if a > 0 && p + 1 - a <= self.window && (best < min || raw[a - 1 + best] == raw[p + best]) {
-                let n = common(raw, a - 1, p, end.min(p + self.nice));
+            if a > 0 && p + 1 - a <= self.window && p + best < stop && (best < min || raw[a - 1 + best] == raw[p + best]) {
+                let n = common(raw, a - 1, p, stop);
                 if n >= min && n > best {
                     best = n;
                     found.push(Match { len: n as u32, dist: (p + 1 - a) as u32 });
