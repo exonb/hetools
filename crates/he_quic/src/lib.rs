@@ -1,4 +1,4 @@
-//! QUIC version 1 without third-party code: RFC 9000 (transport), 9001 (TLS), 9002 (loss, NewReno, pacing), 9221 (datagrams).
+//! QUIC version 1 without third-party code: RFC 9000 (transport), 9001 (TLS), 9002 (loss; the pace follows a model of the way, as BBR does, instead of NewReno), 9221 (datagrams).
 //!
 //! * [`Conn`]: one connection as a state machine without I/O. Datagrams and the time go in; datagrams, events and the time of the
 //!   next timer come out.

@@ -17,19 +17,19 @@ impl Lab {
     }
 
     fn send(&mut self, ms: u32) {
-        let sent = Sent { at: self.t0 + ms * MS, len: 1200, eliciting: true, counted: true, way: 0, kept: vec![] };
+        let at = self.t0 + ms * MS;
+        let mark = self.w.sent(at, 1200);
+        let sent = Sent { at, len: 1200, eliciting: true, counted: true, way: 0, mark, kept: vec![] };
         self.log.sent.insert(self.log.next, sent);
         self.log.next += 1;
-        self.w.sent(1200);
     }
 
     /// Acknowledges numbers; gives how many counted as lost.
     fn ack(&mut self, ms: u32, r: std::ops::RangeInclusive<u64>) -> usize {
         let now = self.t0 + ms * MS;
-        let busy = self.w.busy();
         let acked = self.log.on_ack(now, &[r], Duration::ZERO, &mut self.rtt, &mut self.w, 0).expect("numbers that were sent");
         let lost = self.lost(ms);
-        self.w.arrived(&acked, busy, 0);
+        self.w.arrived(now, &acked, 0);
         lost
     }
 
@@ -67,28 +67,41 @@ fn overtaken_or_too_old() {
     assert!(l.log.loss_at.is_none());
 }
 
-#[test]
-fn the_window() {
-    let mut l = Lab::new();
-    assert_eq!(l.w.size, 12_000);
-    (0..10).for_each(|_| l.send(0));
-    // slow start doubles it
-    assert_eq!((l.ack(100, 0..=9), l.w.size), (0, 24_000));
-    // hardly used: it does not grow
-    l.send(100);
-    l.ack(200, 10..=10);
-    assert_eq!(l.w.size, 24_000);
-    // losses of one round halve it once
-    (0..20).for_each(|_| l.send(200));
-    assert_eq!((l.ack(300, 15..=20), l.w.size), (4, 12_000));
-    assert_eq!((l.ack(301, 25..=30), l.w.size), (4, 12_000));
-    // from there on one packet per round
-    let first = l.log.next;
-    (0..10).for_each(|_| l.send(310));
-    assert_eq!((l.ack(410, first..=first + 9), l.w.size), (0, 13_200));
+/// A way that carries one packet per millisecond, 100 ms there and back, and loses every `nth`; gives the rate at the end (packets per
+/// ms) and what was on the way, in fillings of it.
+fn drive(nth: u64) -> (f64, f64) {
+    let (mut l, mut free, mut way) = (Lab::new(), 0f64, std::collections::VecDeque::new());
+    let (mut got, mut out) = (0, 0f64);
+    const END: u32 = 8000;
+    for ms in 0..END {
+        while way.front().is_some_and(|x: &(f64, u64)| x.0 <= ms as f64) {
+            let (_, n) = way.pop_front().unwrap();
+            if nth == 0 || n % nth != 0 {
+                l.ack(ms, n..=n);
+                got += (ms >= END / 2) as u32;
+            }
+        }
+        l.lost(ms);
+        let now = l.t0 + ms * MS;
+        while l.w.fits(1200) && l.w.pace(now, 1200, &l.rtt).is_ok() {
+            free = free.max(ms as f64) + 1.0;
+            way.push_back((free + 100.0, l.log.next));
+            l.send(ms);
+        }
+        out = out.max(if ms >= END / 2 { l.w.flight as f64 / 120_000.0 } else { 0.0 });
+    }
+    (got as f64 / (END / 2) as f64, out)
 }
 
-/// The table of section 7.6.3, with a shorter round trip.
+#[test]
+fn the_way_is_used_whatever_it_loses_now_and_then() {
+    for (nth, least) in [(0, 0.93), (1000, 0.93), (100, 0.92), (50, 0.9), (20, 0.85)] {
+        let (rate, out) = drive(nth);
+        assert!(rate > least && out < 2.3, "one of {nth} lost: {rate:.3} of the way used, filled {out:.2} times");
+    }
+}
+
+/// A run of losses that takes longer than three timeouts: from the beginning again, with next to nothing.
 #[test]
 fn a_jam() {
     for gap in [false, true] {
@@ -104,9 +117,11 @@ fn a_jam() {
             // one in the middle arrived: no run is long enough
             l.ack(330, 5..=5);
         }
-        l.ack(520, 9..=9);
-        // (what arrived has added one packet)
-        assert_eq!(l.w.size == 3600, !gap, "{}", l.w.size);
+        l.lost(519);
+        let now = l.t0 + 520 * MS;
+        l.log.on_ack(now, &[9..=9], Duration::ZERO, &mut l.rtt, &mut l.w, 0).unwrap();
+        l.lost(520);
+        assert_eq!(l.w.size == 2400, !gap, "{}", l.w.size);
     }
 }
 

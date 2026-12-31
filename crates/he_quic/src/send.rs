@@ -102,9 +102,7 @@ impl Conn {
             let space = &mut self.spaces[s];
             space.log.next = w.draft.pn + 1;
             let counted = w.eliciting || padded;
-            if counted && way == self.way {
-                self.window.sent(len);
-            }
+            let mark = if counted && way == self.way { self.window.sent(now, len) } else { self.window.mark(now) };
             space.mute = if w.eliciting { 0 } else { space.mute + 1 };
             if w.eliciting {
                 space.log.last = Some(now);
@@ -115,7 +113,7 @@ impl Conn {
             }
             // what goes another way is not followed
             if way == self.way && (counted || !w.kept.is_empty()) {
-                space.log.sent.insert(w.draft.pn, Sent { at: now, len, eliciting: w.eliciting, counted, way: self.trip, kept: w.kept });
+                space.log.sent.insert(w.draft.pn, Sent { at: now, len, eliciting: w.eliciting, counted, way: self.trip, mark, kept: w.kept });
             }
             if let Some(u) = self.update.as_mut().filter(|_| s == APP) {
                 u.count += 1;
@@ -194,6 +192,9 @@ impl Conn {
         let want_ack = space.ack_at.is_some_and(|t| t <= now);
         let probing = space.probes > 0;
         let wants = probing || self.has_work(now, s);
+        if !wants && s == APP {
+            self.window.idle();
+        }
         if !want_ack && !wants {
             return None;
         }

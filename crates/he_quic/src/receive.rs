@@ -389,7 +389,6 @@ impl Conn {
         if self.confirmed {
             delay = delay.min(self.their_delay());
         }
-        let busy = self.window.busy();
         let acked = self.spaces[s].log.on_ack(now, ranges, delay, &mut self.rtt, &mut self.window, self.trip);
         let Some(acked) = acked else { return violation("an acknowledgement of what was never sent") };
         if acked.is_empty() {
@@ -403,7 +402,7 @@ impl Conn {
             self.arrived(s, k);
         }
         self.find_lost(now, s);
-        self.window.arrived(&acked, busy, self.trip);
+        self.window.arrived(now, &acked, self.trip);
         Ok(())
     }
 

@@ -51,76 +51,214 @@ impl Rtt {
     }
 }
 
-/// The window of NewReno, with a pace.
+const STARTUP: f64 = 2.89;
+const CYCLE: [f64; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+/// a round that loses more than this part means that the way is too full
+const LOSSY: f64 = 0.03;
+/// rounds the best rate is remembered for
+const MEMORY: u64 = 10;
+/// acknowledgements and threads are late by about so many seconds
+const LATE: f64 = 0.004;
+const LOOK_AGAIN: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    Startup,
+    Drain,
+    Probe(usize),
+    /// little is on the way for a moment, to see the bare round trip
+    Look,
+}
+
+/// The state of deliveries when a packet went, to find the rate when it has arrived.
+#[derive(Clone, Copy)]
+pub struct Mark {
+    delivered: u64,
+    delivered_at: Instant,
+    first_at: Instant,
+    /// there was not enough to send: it says nothing about the limit
+    idle: bool,
+}
+
+/// How much may be on the way, and how fast it goes. Both follow a model of the way (the rate of its narrowest place, the shortest round
+/// trip), as BBR does, and not the first loss: a line that loses a packet now and then is used all the same. The rate is probed a little
+/// above and below in turn; a round that loses more than `LOSSY` lowers it, so that others get their share, but
+/// not below what has got through.
 pub struct Window {
     pub size: u64,
-    slow_until: u64,
     /// bytes on the way
     pub flight: u64,
-    /// losses of what was sent before count no more
-    recovery: Option<Instant>,
-    /// acknowledged since the window has grown last
-    acked: u64,
     mtu: u64,
+    /// before the way is known
+    first: u64,
     /// bytes that may go at once
     tokens: f64,
     filled: Option<Instant>,
     /// nothing goes until there is room for a good part again: so datagrams go, and are acknowledged, many at a time
     rests: bool,
+
+    delivered: u64,
+    /// when the last ones arrived, and when the last of these had been sent
+    times: Option<(Instant, Instant)>,
+    idle_until: u64,
+    round: u64,
+    round_end: u64,
+    round_from: u64,
+    round_lost: u64,
+    round_at: Option<Instant>,
+    /// (round, bytes per second)
+    rates: Vec<(u64, f64)>,
+    rate: f64,
+    full: (f64, u32),
+    mode: Mode,
+    since: Option<Instant>,
+    /// seconds; the shortest there was, when, and the shortest since a new look began
+    trip: f64,
+    trip_at: Option<Instant>,
+    seen: f64,
 }
 
 impl Window {
     pub fn new(mtu: usize) -> Window {
         let mtu = mtu as u64;
         let size = (10 * mtu).min(14720.max(2 * mtu));
-        Window { size, slow_until: u64::MAX, flight: 0, recovery: None, acked: 0, mtu, tokens: size as f64, filled: None, rests: false }
+        Window {
+            size, flight: 0, mtu, first: size, tokens: size as f64, filled: None, rests: false, delivered: 0, times: None, idle_until: 0, round: 0, round_end: 0, round_from: 0, round_lost: 0, round_at: None,
+            rates: Vec::new(), rate: 0.0, full: (0.0, 0), mode: Mode::Startup, since: None, trip: f64::INFINITY, trip_at: None, seen: f64::INFINITY,
+        }
     }
 
     pub fn set_mtu(&mut self, mtu: usize) {
         self.mtu = mtu as u64;
-        self.size = self.size.max(2 * self.mtu);
+        self.resize();
     }
 
-    /// Grows with what has arrived, after the losses have counted. `busy`: the window was in use.
-    pub fn arrived(&mut self, acked: &[Sent], busy: bool, way: u32) {
-        let since = self.recovery;
-        for s in acked.iter().filter(|s| busy && s.counted && s.way == way && since.is_none_or(|r| s.at > r)) {
-            self.grow(s.len as u64);
+    /// Bytes that fill the way.
+    fn way(&self) -> f64 {
+        self.rate * (self.trip + LATE)
+    }
+
+    fn resize(&mut self) {
+        let least = 4.0 * self.mtu as f64;
+        let size = match self.mode {
+            _ if self.rate == 0.0 => self.first as f64,
+            // (never less than there was before the way was known: the first rates are those of a few packets)
+            Mode::Startup => (STARTUP * self.rate * self.trip + self.rate * LATE + 2.0 * least).max(self.first as f64),
+            Mode::Drain => STARTUP * self.rate * self.trip + self.rate * LATE + 2.0 * least,
+            Mode::Probe(_) => 2.0 * self.rate * self.trip + self.rate * LATE + 2.0 * least,
+            Mode::Look => self.way() / 2.0,
+        };
+        self.size = size.max(least) as u64;
+    }
+
+    /// There is nothing to send, though something might go.
+    pub fn idle(&mut self) {
+        self.idle_until = self.delivered + self.flight + 1;
+    }
+
+    /// What is new of an acknowledgement, after its losses have counted.
+    pub fn arrived(&mut self, now: Instant, acked: &[Sent], way: u32) {
+        let ours = || acked.iter().filter(|s| s.counted && s.way == way);
+        let Some(s) = ours().max_by_key(|s| s.at) else { return };
+        self.delivered += ours().map(|s| s.len as u64).sum::<u64>();
+        self.times = Some((now, s.at));
+        let trip = now.saturating_duration_since(s.at).as_secs_f64().max(1e-6);
+        self.seen = self.seen.min(trip);
+        if trip <= self.trip {
+            (self.trip, self.trip_at) = (trip, Some(now));
         }
+        let m = &s.mark;
+        // (what came in a bunch did not go so fast)
+        let took = now.saturating_duration_since(m.delivered_at).max(s.at.saturating_duration_since(m.first_at)).as_secs_f64();
+        let rate = (self.delivered - m.delivered) as f64 / took.max(1e-6);
+        if (!m.idle || rate > self.rate) && took >= self.trip.min(1.0) {
+            self.rates.push((self.round, rate));
+            self.best();
+        }
+        if m.delivered >= self.round_end {
+            self.turn(now, m.idle);
+        }
+        self.steer(now, trip);
+        self.resize();
     }
 
-    fn grow(&mut self, size: u64) {
-        if self.size < self.slow_until {
-            self.size += size;
-        } else {
-            self.acked += size;
-            if self.acked >= self.size {
-                self.acked -= self.size;
-                self.size += self.mtu;
+    fn best(&mut self) {
+        self.rate = self.rates.iter().map(|r| r.1).fold(0.0, f64::max);
+    }
+
+    /// A round trip is over; one without enough to send does not age the rates.
+    fn turn(&mut self, now: Instant, idle: bool) {
+        let went = self.delivered - self.round_from;
+        let all = went + self.round_lost;
+        let through = self.round_at.replace(now).map_or(0.0, |t| went as f64 / now.saturating_duration_since(t).as_secs_f64().max(1e-6));
+        let lossy = self.round_lost as f64 > LOSSY * all as f64 && self.round_lost > 2 * self.mtu;
+        (self.round, self.round_end, self.round_from, self.round_lost) = (self.round + !idle as u64, self.delivered + self.flight, self.delivered, 0);
+        // (the last one is kept, however old: a pause does not make the way slower)
+        let (old, last) = (self.round.saturating_sub(MEMORY), self.rates.len().saturating_sub(1));
+        let mut i = 0;
+        self.rates.retain(|r| {
+            i += 1;
+            r.0 >= old || i > last
+        });
+        if lossy && !idle {
+            let least = through.min(self.rate);
+            self.rates.iter_mut().for_each(|r| r.1 = (r.1 * 0.85).max(least));
+        }
+        self.best();
+        if self.mode == Mode::Startup && !idle {
+            self.full = if self.rate >= self.full.0 * 1.25 { (self.rate, 0) } else { (self.full.0, self.full.1 + 1) };
+            if self.full.1 >= 3 || lossy {
+                self.mode = Mode::Drain;
             }
         }
     }
 
-    /// A packet sent at that time was lost.
-    fn lost(&mut self, now: Instant, sent: Instant) {
-        if self.recovery.is_none_or(|r| sent > r) {
-            self.recovery = Some(now);
-            self.size = (self.size / 2).max(2 * self.mtu);
-            (self.slow_until, self.acked) = (self.size, 0);
-        }
+    fn steer(&mut self, now: Instant, trip: f64) {
+        let spent = now.saturating_duration_since(*self.since.get_or_insert(now)).as_secs_f64();
+        let little = self.flight as f64 <= self.way();
+        let to = match self.mode {
+            Mode::Drain if little => Mode::Probe(2),
+            Mode::Probe(_) if self.trip_at.is_some_and(|t| now.saturating_duration_since(t) > LOOK_AGAIN) => {
+                self.seen = f64::INFINITY;
+                Mode::Look
+            }
+            Mode::Look if spent > (2.0 * trip).max(0.02) && self.seen.is_finite() => {
+                (self.trip, self.trip_at) = (self.seen, Some(now));
+                Mode::Probe(0)
+            }
+            Mode::Probe(1) if little => Mode::Probe(2),
+            Mode::Probe(i) if spent > self.trip.max(LATE) => Mode::Probe((i + 1) % CYCLE.len()),
+            _ => return,
+        };
+        (self.mode, self.since) = (to, Some(now));
     }
 
+    fn lost(&mut self, bytes: u64) {
+        self.round_lost += bytes;
+    }
+
+    /// Nothing gets through any more: what was known does not hold.
     fn jammed(&mut self) {
-        (self.size, self.recovery, self.acked) = (2 * self.mtu, None, 0);
+        *self = Window { flight: self.flight, delivered: self.delivered, round_end: self.delivered, round_from: self.delivered, first: 2 * self.mtu, ..Window::new(self.mtu as usize) };
+        self.size = self.first;
     }
 
-    pub fn busy(&self) -> bool {
-        self.flight + 3 * self.mtu >= self.size || self.size < self.slow_until && 2 * self.flight >= self.size
+    fn speed(&self, rtt: &Rtt) -> f64 {
+        if self.rate == 0.0 {
+            return 1.25 * self.size as f64 / rtt.smooth.as_secs_f64().max(1e-6);
+        }
+        self.rate
+            * match self.mode {
+                Mode::Startup => STARTUP,
+                Mode::Drain => 1.0 / STARTUP,
+                Mode::Probe(i) => CYCLE[i],
+                Mode::Look => 1.0,
+            }
     }
 
-    /// When a packet of `len` bytes may go to keep the pace: a little faster than a window in a round trip.
+    /// When a packet of `len` bytes may go to keep the pace.
     pub fn pace(&mut self, now: Instant, len: usize, rtt: &Rtt) -> Result<(), Instant> {
-        let rate = 1.25 * self.size as f64 / rtt.smooth.as_secs_f64().max(1e-6);
+        let rate = self.speed(rtt);
         let most = (10.0 * self.mtu as f64).max(rate * 0.002);
         let since = now.saturating_duration_since(*self.filled.get_or_insert(now)).as_secs_f64();
         self.tokens = (self.tokens + since * rate).min(most);
@@ -142,9 +280,20 @@ impl Window {
         good
     }
 
-    pub fn sent(&mut self, len: usize) {
+    /// Something goes.
+    pub fn sent(&mut self, now: Instant, len: usize) -> Mark {
+        if self.flight == 0 {
+            self.times = Some((now, now));
+        }
         self.flight += len as u64;
         self.tokens -= len as f64;
+        self.mark(now)
+    }
+
+    /// For what does not count.
+    pub fn mark(&self, now: Instant) -> Mark {
+        let (delivered_at, first_at) = self.times.unwrap_or((now, now));
+        Mark { delivered: self.delivered, delivered_at, first_at, idle: self.idle_until > self.delivered }
     }
 }
 
@@ -157,6 +306,7 @@ pub struct Sent {
     pub counted: bool,
     /// the way it took: another one says nothing about this one
     pub way: u32,
+    pub mark: Mark,
     pub kept: Vec<Kept>,
 }
 
@@ -227,7 +377,7 @@ impl Log {
         }
         // a run of lost packets with none in between that arrived
         let (mut run, mut before): (Option<Instant>, _) = (None, None);
-        let (mut jam, mut last) = (false, None);
+        let (mut jam, mut gone) = (false, 0);
         let mut out = Vec::with_capacity(lost.len());
         for n in lost {
             let Some(s) = self.sent.remove(&n) else { continue };
@@ -237,7 +387,7 @@ impl Log {
                 w.flight -= s.len as u64;
                 let probe = s.kept.iter().any(|k| matches!(k, Kept::Mtu(_)));
                 if !probe {
-                    last = last.max(Some(s.at));
+                    gone += s.len as u64;
                 }
                 if !follows {
                     run = None;
@@ -248,9 +398,7 @@ impl Log {
             }
             out.push(s);
         }
-        if let Some(at) = last {
-            w.lost(now, at);
-        }
+        w.lost(gone);
         if jam {
             w.jammed();
         }

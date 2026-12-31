@@ -733,7 +733,13 @@ fn serve(lane: &'static Lane, mut ctx: Ctx) {
     loop {
         let stop = STOP.load(Acquire);
         if stop && fly.iter().all(|f| f.is_none()) {
-            return;
+            // The process is ending: this thread stays as it is and frees nothing. Its end runs the driver's per-thread
+            // teardown beside the driver's own exit handler; seen 2026-12-30 with NVIDIA 580 on Linux: the two lock each
+            // other, a driver thread spins and the process never ends, after all the output is written.
+            STOPPED.store(true, Release);
+            loop {
+                std::thread::park();
+            }
         }
         // (a net for builds that unwind; nothing in here is meant to panic)
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
