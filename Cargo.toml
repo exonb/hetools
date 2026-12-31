@@ -12,7 +12,6 @@ linker_messages = "allow"
 
 [workspace.dependencies]
 anyhow = "1"
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # distributions and special functions only: without nalgebra / rand (wasm)
 statrs = { version = "0.18", default-features = false }
 he_hash = { path = "crates/he_hash" }

@@ -9,8 +9,5 @@ description = "Compression for every project: gzip / zlib / raw deflate in memor
 workspace = true
 
 [dependencies]
-flate2 = { workspace = true }
-# the same zlib-rs as flate2's, with `std`: without it zlib-rs detects no CPU features and inflates and checksums without SIMD
-zlib-rs = { version = "0.6", features = ["std"] }
 he_par = { workspace = true }
 he_block = { workspace = true }

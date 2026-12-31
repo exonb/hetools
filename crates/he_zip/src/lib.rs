@@ -1,9 +1,9 @@
-//! Compression for every project. Callers see this interface only: the backend (zlib-rs today) and any parallel work stay
+//! Compression for every project. Callers see this interface only: the codec (our own) and any parallel work stay
 //! inside, so either can change without touching a caller.
 //!
 //! Defaults first: every function has a plain form with the default level; the `_with` forms take a [`Level`].
 //!
-//! - memory: [`gzip`] / [`gunzip`], [`bgzf`], [`zlib`] / [`unzlib`], [`deflate`] / [`inflate`] (raw), [`crc32`]
+//! - memory: [`gzip`] / [`gunzip`], [`bgzf`], [`zlib`] / [`unzlib`], [`deflate`] / [`inflate`] / [`inflate_at`] (raw), [`crc32`]
 //! - files and streams: [`open`] / [`reader`] read gzip (one member or many; a stream of complete members is complete, a BGZF
 //!   end-of-file marker is not required) or plain bytes, found by the content;
 //!   [`whole`] gives a whole file as one slice (plain: memory-mapped; gzip: inflated);
@@ -19,13 +19,20 @@
 
 mod backend;
 mod chunks;
+#[cfg(test)]
+mod codec_tests;
+mod deflate;
+mod huffman;
+mod inflate;
 mod mem;
 mod member;
+mod parse;
 mod read;
+mod sum;
 mod write;
 
 pub use chunks::{chunks, chunks_to, chunks_with, Chunk, Chunks};
-pub use mem::{bgzf, bgzf_block, crc32, deflate, deflate_with, gunzip, gzip, gzip_with, inflate, unzlib, zlib, zlib_with, BGZF_BLOCK, BGZF_END};
+pub use mem::{bgzf, bgzf_block, crc32, deflate, deflate_with, gunzip, gzip, gzip_with, inflate, inflate_at, unzlib, zlib, zlib_with, BGZF_BLOCK, BGZF_END};
 pub use read::{open, reader, whole, Reader, Whole};
 pub use write::{create, create_with, writer, writer_with, Writer};
 
