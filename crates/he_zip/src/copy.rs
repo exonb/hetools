@@ -104,10 +104,12 @@ pub(crate) fn u64_at(b: &[u8], i: usize) -> u64 {
 /// Length of the common run of `b[a..]` and `b[p..]` (`a < p`), `p` running to `end` at most.
 #[inline(always)]
 pub(crate) fn common(b: &[u8], a: usize, p: usize, end: usize) -> usize {
-    debug_assert!(a < p && end <= b.len());
+    assert!(a < p && end <= b.len());
     let mut n = 0;
     while p + n + 8 <= end {
-        let x = u64_at(b, a + n) ^ u64_at(b, p + n);
+        // SAFETY: a < p and p + n + 8 <= end, which is inside
+        let at = |i: usize| unsafe { b.as_ptr().add(i + n).cast::<u64>().read_unaligned() };
+        let x = u64::from_le(at(a) ^ at(p));
         if x != 0 {
             return n + (x.trailing_zeros() / 8) as usize;
         }

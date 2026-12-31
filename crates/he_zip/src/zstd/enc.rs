@@ -193,7 +193,7 @@ fn literals(b: &[u8], kept: &mut Option<Code>, out: &mut Vec<u8>) {
         Some((size, d)) if size < old => (size, Some(d)),
         _ => (old, None),
     };
-    // (an eighth of a percent has to be won for the work of decoding)
+    // (a 64th has to be won for the work of decoding)
     if size.saturating_add(n / 64 + 1) >= n {
         return raw(out);
     }

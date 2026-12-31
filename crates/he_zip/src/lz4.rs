@@ -251,7 +251,7 @@ pub fn block_with(raw: &[u8], l: Level) -> Vec<u8> {
         0
     } else {
         match l {
-            Level::Fastest => greedy(raw, 5, &mut out),
+            Level::Fastest => greedy(raw, 3, &mut out),
             Level::Fast | Level::Default => greedy(raw, 1, &mut out),
             Level::Best => cheapest(raw, &mut out),
         }

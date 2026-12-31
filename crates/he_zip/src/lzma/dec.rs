@@ -1,6 +1,7 @@
 //! The LZMA decoder: range decoder, model and copies in one loop.
 use super::model::*;
 use crate::copy::{copy_back, copy_back_exact};
+use std::hint::select_unpredictable;
 
 /// bytes that may be read behind the last one of the stream: one symbol takes 20 at most
 const PAD: usize = 32;
@@ -161,27 +162,26 @@ impl Decoder {
                 }
             }};
         }
-        // a bit of a value, without a branch: 0 or 1, and all ones for 0
+        // a bit of a value, without a branch
         macro_rules! digit {
             ($at:expr) => {{
                 normal!();
                 let q = unsafe { &mut *probs.add($at) };
                 let v = *q as u32;
                 let bound = (range >> 11) * v;
-                let rest = code.wrapping_sub(bound);
-                let zero = 0u32.wrapping_sub((code < bound) as u32);
-                range = (range - bound) ^ (((range - bound) ^ bound) & zero);
-                code = rest.wrapping_add(bound & zero);
+                let zero = code < bound;
+                range = select_unpredictable(zero, bound, range - bound);
+                code = select_unpredictable(zero, code, code.wrapping_sub(bound));
                 // v + (2048 - v) / 32 or v - v / 32
-                *q = v.wrapping_sub(((v as i32).wrapping_sub(((2048 - 31) & zero) as i32) >> 5) as u32) as Prob;
-                (zero.wrapping_add(1), zero)
+                *q = v.wrapping_sub(((v as i32 - select_unpredictable(zero, 2048 - 31, 0)) >> 5) as u32) as Prob;
+                !zero as u32
             }};
         }
         macro_rules! tree {
             ($base:expr, $bits:literal) => {{
                 let (base, mut m) = ($base, 1usize);
                 for _ in 0..$bits {
-                    m = m << 1 | digit!(base + m).0 as usize;
+                    m = m << 1 | digit!(base + m) as usize;
                 }
                 m - (1 << $bits)
             }};
@@ -222,13 +222,13 @@ impl Decoder {
                         for _ in 0..8 {
                             same <<= 1;
                             let b = same & off;
-                            let (d, zero) = digit!(ctx + off + b + m);
-                            m = m << 1 | d as usize;
-                            off = b ^ (off & zero as usize);
+                            let d = digit!(ctx + off + b + m) as usize;
+                            m = m << 1 | d;
+                            off = b ^ (off & d.wrapping_sub(1));
                         }
                     } else {
                         for _ in 0..8 {
-                            m = m << 1 | digit!(ctx + m).0 as usize;
+                            m = m << 1 | digit!(ctx + m) as usize;
                         }
                     }
                     unsafe { *to.add(p) = m as u8 };
@@ -254,7 +254,7 @@ impl Decoder {
                             let base = LOW + ((slot - 4) << 5);
                             let (mut m, mut v) = (1usize, 0);
                             for k in 0..bits {
-                                let d = digit!(base + m).0;
+                                let d = digit!(base + m);
                                 m = m << 1 | d as usize;
                                 v |= d << k;
                             }
@@ -271,7 +271,7 @@ impl Decoder {
                             }
                             let (mut m, mut low) = (1usize, 0);
                             for k in 0..4 {
-                                let d = digit!(ALIGN + m).0;
+                                let d = digit!(ALIGN + m);
                                 m = m << 1 | d as usize;
                                 low |= d << k;
                             }
