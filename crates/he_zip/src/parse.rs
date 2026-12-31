@@ -19,6 +19,7 @@ pub(crate) struct Seq {
 const MOST: usize = 258;
 /// A piece ends after about so many literals, or half as many matches.
 const PIECE: usize = 4096;
+const QUICK_PIECE: usize = 4 * PIECE;
 /// No matches start in the last bytes: words of this size are read.
 const TAIL: usize = 16;
 
@@ -257,7 +258,7 @@ impl Parser {
     fn quick<const WAYS: usize, const BYTES: u32, const LAZY: bool>(&mut self, c: &[u8], mut p: usize, seqs: &mut Vec<Seq>) -> usize {
         let end = c.len().saturating_sub(TAIL);
         let mut lit = p;
-        let (mut lits, full) = (0, seqs.len() + PIECE / 2);
+        let (mut lits, full) = (0, seqs.len() + QUICK_PIECE / 2);
         while p < end {
             let mut m = self.probe::<WAYS, BYTES>(c, p);
             if m.dist == 0 {
@@ -265,7 +266,7 @@ impl Parser {
                 let next = (p + 1 + ((p - lit) >> 6)).min(c.len());
                 c[p..next].iter().for_each(|&b| self.hist.lens[b as usize] += 1);
                 p = next;
-                if p - lit >= PIECE {
+                if p - lit >= QUICK_PIECE {
                     return self.end(seqs, lit, p);
                 }
                 continue;
@@ -295,7 +296,7 @@ impl Parser {
                 keep(next - 2);
             }
             (p, lit) = (next, next);
-            if seqs.len() >= full || lits >= PIECE {
+            if seqs.len() >= full || lits >= QUICK_PIECE {
                 return p;
             }
         }
