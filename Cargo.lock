@@ -170,6 +170,7 @@ name = "he_h2"
 version = "0.1.0"
 dependencies = [
  "he_http",
+ "he_tls",
 ]
 
 [[package]]
@@ -203,6 +204,7 @@ dependencies = [
 name = "he_http"
 version = "0.1.0"
 dependencies = [
+ "he_crypt",
  "he_hash",
 ]
 

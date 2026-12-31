@@ -1,3 +1,5 @@
+mod client;
+
 use crate::frame::*;
 use crate::qpack::{self, Raw};
 use crate::sessions::{code_from_wire, code_to_wire};
@@ -147,7 +149,7 @@ fn site(a: Ask, mut b: Body, r: Reply) -> io::Result<()> {
     }
 }
 
-struct Client {
+struct Teller {
     _udp: Socket<Plain>,
     s: he_quic::Session,
     control: Sender,
@@ -163,14 +165,14 @@ fn connect(server: &Server, lim: Config) -> (Socket<Plain>, he_quic::Session) {
 
 const BOTH: [u64; 4] = [setting::DATAGRAM, 1, setting::WEBTRANSPORT, 1];
 
-impl Client {
-    fn new(server: &Server) -> Client {
+impl Teller {
+    fn new(server: &Server) -> Teller {
         let (udp, s) = connect(server, Config::default());
         let mut control = s.open_uni().unwrap();
         let mut o = vec![0];
         put_ints(&mut o, SETTINGS, &[&BOTH[..], &[0x1f * 5 + 0x21, 7]].concat());
         control.write_all(&o).unwrap();
-        Client { _udp: udp, s, control }
+        Teller { _udp: udp, s, control }
     }
 
     fn send(&self, b: &[u8]) -> Receiver {
@@ -239,7 +241,7 @@ fn parse(mut b: &[u8]) -> (u16, Raw, Vec<u8>) {
 #[test]
 fn requests() {
     let server = serve(Limits::default(), site);
-    let c = Client::new(&server);
+    let c = Teller::new(&server);
     // the server's own stream comes with its settings
     let (_, mut control) = c.s.accept().unwrap();
     let mut b = [0; 3];
@@ -284,7 +286,7 @@ fn requests() {
 #[test]
 fn large_bodies_at_the_same_time() {
     let server = serve(Limits { stream_window: 1 << 16, headers: 4096, send_buffer: 30_000, ..Limits::default() }, site);
-    let c = Client::new(&server);
+    let c = Teller::new(&server);
     std::thread::scope(|s| {
         for i in 0..12 {
             let c = &c;
@@ -309,7 +311,7 @@ fn large_bodies_at_the_same_time() {
 #[test]
 fn faults_of_requests() {
     let server = serve(Limits { headers: 2000, ..Limits::default() }, site);
-    let c = Client::new(&server);
+    let c = Teller::new(&server);
     let post = |n: &str, d: &[u8]| [ask("POST", "/late", &[("content-length", n)]), data(d)].concat();
     let long = "x".repeat(3000);
     let get = |f: &[(&str, &str)]| headers(f);
@@ -395,7 +397,7 @@ fn faults_of_connections() {
         ("a session that is no request", vec![0x40, 0x54, 1], code::ID),
     ];
     for (what, b, want) in bidi {
-        let c = Client::new(&server);
+        let c = Teller::new(&server);
         let _r = c.send(&b);
         assert_eq!(c.ended(), want, "{what}");
     }
@@ -407,28 +409,28 @@ fn faults_of_connections() {
     }
     // streams that have to stay, and that may be there once
     for finish in [true, false] {
-        let mut c = Client::new(&server);
+        let mut c = Teller::new(&server);
         assert_eq!(c.get("/say").0, 200);
         c.control = c.s.open_uni().map(|o| std::mem::replace(&mut c.control, o)).map(|o| if finish { o.finish().unwrap() } else { o.reset(1) }).and_then(|()| c.s.open_uni()).unwrap();
         assert_eq!(c.ended(), code::CLOSED_CRITICAL);
     }
-    let c = Client::new(&server);
+    let c = Teller::new(&server);
     let mut again = c.s.open_uni().unwrap();
     again.write_all(&control(vec![])).unwrap();
     assert_eq!(c.ended(), code::STREAM_CREATION);
-    let c = Client::new(&server);
+    let c = Teller::new(&server);
     c.s.accept().unwrap().1.stop(1);
     assert_eq!(c.ended(), code::CLOSED_CRITICAL);
-    let c = Client::new(&server);
+    let c = Teller::new(&server);
     c.s.send_datagram(vec![0xff]).unwrap();
     assert_eq!(c.ended(), code::DATAGRAM);
     // an unknown stream is not wanted, and no more
-    let c = Client::new(&server);
+    let c = Teller::new(&server);
     let mut o = c.s.open_uni().unwrap();
     o.write_all(&[0x21, 1, 2, 3]).unwrap();
     assert_eq!(c.get("/say").0, 200);
     // the server stands
-    assert_eq!(Client::new(&server).get("/say").0, 200);
+    assert_eq!(Teller::new(&server).get("/say").0, 200);
 }
 
 #[test]
@@ -436,7 +438,7 @@ fn damaged_and_cut() {
     let server = serve(Limits { sessions: 2, burst: 1 << 20, ..Limits::default() }, site);
     let whole = [ask("POST", "/late", &[("content-length", "5"), ("priority", "u=1, i")]), data(b"12345"), headers(&[("x", "y")]), vec![0x21, 1, 0]].concat();
     let mut d = Dice(9);
-    let mut c = Client::new(&server);
+    let mut c = Teller::new(&server);
     for i in 0..whole.len() * 6 {
         let mut b = whole.clone();
         if i < b.len() {
@@ -448,7 +450,7 @@ fn damaged_and_cut() {
         let mut r = c.send(&b);
         // it answers, breaks off or ends the connection, but it says something
         if r.read_to_end(&mut Vec::new()).is_err() && c.s.ended(Duration::from_millis(2)).is_some() {
-            c = Client::new(&server);
+            c = Teller::new(&server);
         }
     }
     let mut control = vec![0];
@@ -467,13 +469,13 @@ fn damaged_and_cut() {
         })
         .collect();
     drop(ends);
-    assert_eq!(Client::new(&server).get("/say").0, 200);
+    assert_eq!(Teller::new(&server).get("/say").0, 200);
 }
 
 #[test]
 fn a_tunnel() {
     let server = serve(Limits::default(), site);
-    let c = Client::new(&server);
+    let c = Teller::new(&server);
     let (mut o, mut r) = c.s.open().unwrap();
     let up = [(":method", "CONNECT"), (":protocol", "websocket"), (":scheme", "https"), (":authority", "localhost"), (":path", "/ws"), ("sec-websocket-version", "13")];
     o.write_all(&headers(&up)).unwrap();
@@ -495,7 +497,7 @@ fn a_tunnel() {
     let web = [&[(":method", "CONNECT"), (":protocol", "webtransport")], &up[2..5]].concat();
     assert_eq!(answer(c.send(&headers(&web))).0, 501);
     let server = serve(Limits { websocket: false, ..Limits::default() }, site);
-    let c = Client::new(&server);
+    let c = Teller::new(&server);
     let e = c.send(&headers(&up)).read_to_end(&mut Vec::new()).unwrap_err();
     assert!(e.to_string().contains("0x10e"));
 }
@@ -503,7 +505,7 @@ fn a_tunnel() {
 #[test]
 fn waits_to_be_told() {
     let server = serve(Limits::default(), site);
-    let c = Client::new(&server);
+    let c = Teller::new(&server);
     let (mut o, mut r) = c.s.open().unwrap();
     o.write_all(&ask("POST", "/late", &[("expect", "100-continue")])).unwrap();
     let want = headers(&[(":status", "100")]);
@@ -526,7 +528,7 @@ fn too_much() {
         o2.fetch_sub(1, Ordering::SeqCst);
         e.and_then(|()| r.send(&he_http::fail(200, "")))
     });
-    let c = Client::new(&server);
+    let c = Teller::new(&server);
     let mut n = 0;
     while n < 300 && c.s.ended(Duration::from_millis(0)).is_none() {
         let Ok((mut o, r)) = c.s.open() else { break };
@@ -570,8 +572,8 @@ fn a_client_that_takes_nothing() {
 #[test]
 fn taking_leave() {
     let server = serve(Limits::default(), site);
-    let c = Client::new(&server);
-    let idle = Client::new(&server);
+    let c = Teller::new(&server);
+    let idle = Teller::new(&server);
     let (_, mut control) = c.s.accept().unwrap();
     let (mut o, r) = c.s.open().unwrap();
     o.write_all(&ask("POST", "/late", &[])).unwrap();
@@ -636,7 +638,7 @@ fn read_all(r: &mut impl Read) -> Vec<u8> {
 #[test]
 fn a_session() {
     let (server, news) = rooms(Limits::default());
-    let c = Client::new(&server);
+    let c = Teller::new(&server);
     let (mut o, mut r) = c.s.open().unwrap();
     // a stream and a datagram overtake the request
     let mut early = c.s.open_uni().unwrap();
@@ -771,7 +773,7 @@ fn sessions_and_their_limits() {
     let (mut o, mut r) = s.open().unwrap();
     o.write_all(&headers(&WEB)).unwrap();
     assert!(r.read(&mut [0; 9]).unwrap_err().to_string().contains("0x10e"));
-    let c = Client::new(&server);
+    let c = Teller::new(&server);
     let no = [&WEB[..4], &[(":path", "/closed")]].concat();
     assert_eq!(answer(c.send(&headers(&no))).0, 403);
 }

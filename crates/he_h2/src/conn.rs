@@ -1,8 +1,8 @@
 //! The state of a connection: bytes in, events and bytes out (RFC 9113, 5 and 6).
 use crate::frame::*;
 use crate::hpack::{keep, Decoder, Encoder, Keep};
-use crate::message::{ask, is_field, is_trailer, priority, NAMED, SILENT};
-use crate::types::{Code, Denied, Event, Fields, Limits, Priority, Turn};
+use crate::message::{answer, ask, call, is_field, is_trailer, priority, NAMED, SILENT};
+use crate::types::{Call, Code, Denied, Event, Fields, Limits, Priority, Turn};
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -10,7 +10,7 @@ const TABLE: usize = 4096;
 const WINDOW: i64 = 65535;
 /// frames that one field block may take: far more than the largest one needs
 const PARTS: u32 = 64;
-/// control bytes that may wait for a client that does not read
+/// control bytes that may wait for someone who does not read
 const OUT_MAX: usize = 1 << 16;
 /// of so many turns one goes to the stream that has waited longest, whatever its urgency
 const ALMS: u64 = 16;
@@ -21,10 +21,12 @@ struct Stream {
     id: u32,
     /// not closed
     open: bool,
-    /// whoever answers it has not let go of it
+    /// whoever answers it, or has asked, has not let go of it
     held: bool,
-    /// the client may still send
+    /// the other side may still send
     receiving: bool,
+    /// its request or answer is there: what follows is the body
+    heard: bool,
     /// bytes its content-length still promises
     left: Option<u64>,
     recv: i64,
@@ -34,7 +36,7 @@ struct Stream {
     bare: bool,
     tunnel: bool,
     go_on: bool,
-    /// an answer that waits for its turn
+    /// an answer or a request that waits for its turn
     head: Option<Fields>,
     answered: bool,
     offered: usize,
@@ -47,6 +49,30 @@ struct Stream {
 }
 
 impl Stream {
+    fn new(id: u32, recv: u32, send: i64, clock: u64) -> Stream {
+        Stream {
+            id,
+            open: true,
+            held: false,
+            receiving: true,
+            heard: true,
+            left: None,
+            recv: recv as i64,
+            owed: 0,
+            send,
+            bare: false,
+            tunnel: false,
+            go_on: false,
+            head: None,
+            answered: false,
+            offered: 0,
+            ends: false,
+            done: false,
+            priority: SILENT,
+            served: clock,
+        }
+    }
+
     fn ready(&self, window: i64) -> bool {
         self.open && self.answered && self.head.is_none() && !self.done && if self.offered > 0 { self.send > 0 && window > 0 } else { self.ends }
     }
@@ -59,7 +85,7 @@ struct Block {
     bytes: Vec<u8>,
 }
 
-/// What a stream that is not open is to the client's frames.
+/// What a stream is to the frames that come in for it.
 enum Standing {
     Idle,
     Open(usize),
@@ -72,8 +98,11 @@ enum Standing {
 
 pub struct Conn {
     lim: Limits,
+    client: bool,
     prefaced: bool,
     settled: bool,
+    /// streams that the server allows its client
+    most: usize,
     dec: Decoder,
     enc: Encoder,
     block: Option<Block>,
@@ -86,7 +115,7 @@ pub struct Conn {
     accept: u32,
     /// priorities of streams that are still to come
     early: Vec<(u32, Priority)>,
-    /// the first window of a stream towards the client
+    /// the first window of a stream towards the other side
     window: i64,
     send: i64,
     recv: i64,
@@ -97,30 +126,45 @@ pub struct Conn {
     clock: u64,
     failed: Option<Code>,
     leaving: bool,
-    client_leaves: bool,
+    parted: Option<Code>,
+    /// streams whose end went out with their head
+    whole: Vec<u32>,
 }
 
 impl Conn {
-    pub fn new(mut lim: Limits) -> Conn {
+    /// The server's side.
+    pub fn new(lim: Limits) -> Conn {
+        Conn::start(lim, false)
+    }
+
+    /// The client's side.
+    pub fn client(lim: Limits) -> Conn {
+        Conn::start(lim, true)
+    }
+
+    fn start(mut lim: Limits, client: bool) -> Conn {
         let window = |n: u32| n.clamp(WINDOW as u32, WINDOW_MAX as u32);
         (lim.stream_window, lim.conn_window) = (window(lim.stream_window), window(lim.conn_window));
         let mut out = Vec::new();
-        let all = [
-            (MAX_CONCURRENT_STREAMS, lim.streams),
-            (INITIAL_WINDOW_SIZE, lim.stream_window),
-            (MAX_HEADER_LIST_SIZE, lim.headers),
-            (NO_RFC7540_PRIORITIES, 1),
-            (ENABLE_CONNECT_PROTOCOL, 1),
-        ];
-        put_settings(&mut out, &all[..4 + lim.websocket as usize]);
+        let both = [(INITIAL_WINDOW_SIZE, lim.stream_window), (MAX_HEADER_LIST_SIZE, lim.headers), (NO_RFC7540_PRIORITIES, 1)];
+        if client {
+            out.extend_from_slice(PREFACE);
+            put_settings(&mut out, &[&[(ENABLE_PUSH, 0)][..], &both].concat());
+        } else {
+            let tunnels = [(ENABLE_CONNECT_PROTOCOL, 1)];
+            put_settings(&mut out, &[&[(MAX_CONCURRENT_STREAMS, lim.streams)][..], &both, &tunnels[..lim.websocket as usize]].concat());
+        }
         let recv = lim.conn_window as i64;
         if recv > WINDOW {
             put_window(&mut out, 0, recv - WINDOW);
         }
         Conn {
             lim,
-            prefaced: false,
+            client,
+            prefaced: client,
             settled: false,
+            // until the server has said how many
+            most: 1,
             dec: Decoder::new(TABLE),
             enc: Encoder::new(TABLE),
             block: None,
@@ -139,12 +183,13 @@ impl Conn {
             clock: 0,
             failed: None,
             leaving: false,
-            client_leaves: false,
+            parted: None,
+            whole: Vec::new(),
         }
     }
 
     /// Reads the whole frames at the start of `b`, which are the connection's next bytes; how many they are (the caller keeps
-    /// the rest, less than a frame of 16393 bytes) and what they mean. `now` only measures how much the client demands.
+    /// the rest, less than a frame of 16393 bytes) and what they mean. `now` only measures how much the other side demands.
     pub fn receive<'a>(&mut self, b: &'a [u8], now: Instant) -> (usize, Vec<Event<'a>>) {
         let (mut at, mut ev) = (0, Vec::new());
         let since = self.at.replace(now).map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
@@ -183,6 +228,7 @@ impl Conn {
         match f.kind {
             DATA | HEADERS | PRIORITY | RST_STREAM | CONTINUATION if whole => Err(Code::Protocol),
             SETTINGS | PING | GOAWAY | PRIORITY_UPDATE if !whole => Err(Code::Protocol),
+            PRIORITY_UPDATE if self.client => Err(Code::Protocol),
             DATA => self.data(f, ev),
             HEADERS => {
                 if f.id % 2 == 0 {
@@ -233,7 +279,7 @@ impl Conn {
                 let p = f.exactly(8)?;
                 if !f.has(ACK) {
                     put_frame(&mut self.out, PING, ACK, 0, p);
-                } else if p == LEAVING && self.leaving && self.accept == ID_MAX {
+                } else if p == LEAVING && self.leaving && !self.client && self.accept == ID_MAX {
                     self.accept = self.last;
                     self.go_away(Code::None);
                 }
@@ -243,7 +289,18 @@ impl Conn {
                 if f.payload.len() < 8 {
                     return Err(Code::FrameSize);
                 }
-                self.client_leaves = true;
+                self.parted = Some(Code::from(be32(&f.payload[4..])));
+                if self.client {
+                    // what the server has not looked at may be asked again elsewhere
+                    let last = be32(f.payload) & ID_MAX;
+                    let lost: Vec<u32> = self.streams.iter().filter(|s| s.open && s.id > last).map(|s| s.id).collect();
+                    for id in lost {
+                        if let Standing::Open(i) = self.standing(id) {
+                            ev.push(Event::Reset { id, code: Code::Refused });
+                            self.close(i, false);
+                        }
+                    }
+                }
                 self.spend(1)
             }
             WINDOW_UPDATE => self.window(f, ev),
@@ -287,7 +344,7 @@ impl Conn {
             Some(Code::StreamClosed)
         } else if n > s.recv {
             Some(Code::FlowControl)
-        } else if s.left.is_some_and(|l| len > l || ends && len < l) {
+        } else if !s.heard || s.left.is_some_and(|l| len > l || ends && len < l) {
             Some(Code::Protocol)
         } else {
             None
@@ -317,7 +374,7 @@ impl Conn {
                 all.push((n.to_vec(), v.to_vec()));
             }
         };
-        // also when nobody wants them: the table must stay that of the client
+        // also when nobody wants them: the table must stay that of the other side
         self.dec.decode(block, each).map_err(|_| Code::Compression)?;
         match self.standing(id) {
             Standing::Ours => self.spend(1),
@@ -327,6 +384,9 @@ impl Conn {
                 if !s.receiving {
                     return self.reset_stream(id, Code::StreamClosed, ev);
                 }
+                if !s.heard {
+                    return self.heard(i, ends, (size <= max).then_some(&all[..]), ev);
+                }
                 if !ends || s.tunnel || s.left.is_some_and(|l| l > 0) || !is_trailer(&all) {
                     return self.reset_stream(id, Code::Protocol, ev);
                 }
@@ -335,6 +395,7 @@ impl Conn {
                 self.settle(id);
                 Ok(())
             }
+            Standing::Idle if self.client => Err(Code::Protocol),
             Standing::Idle => {
                 self.last = id;
                 let early = self.early.iter().find(|e| e.0 == id).map(|e| e.1);
@@ -343,26 +404,7 @@ impl Conn {
                     self.refuse(id, Code::Refused);
                     return self.spend(1);
                 }
-                let mut s = Stream {
-                    id,
-                    open: true,
-                    held: false,
-                    receiving: !ends,
-                    left: None,
-                    recv: self.lim.stream_window as i64,
-                    owed: 0,
-                    send: self.window,
-                    bare: false,
-                    tunnel: false,
-                    go_on: false,
-                    head: None,
-                    answered: false,
-                    offered: 0,
-                    ends: false,
-                    done: false,
-                    priority: SILENT,
-                    served: self.clock,
-                };
+                let mut s = Stream { receiving: !ends, ..Stream::new(id, self.lim.stream_window, self.window, self.clock) };
                 let refuse = |status| (true, Some(vec![(":status".to_string(), String::from(status))]));
                 if size > max {
                     (s.answered, s.head) = refuse("431");
@@ -390,6 +432,23 @@ impl Conn {
         }
     }
 
+    /// The head of an answer; `all` None: too long.
+    fn heard(&mut self, i: usize, ends: bool, all: Option<&[(Vec<u8>, Vec<u8>)]>, ev: &mut Vec<Event>) -> Result<(), Code> {
+        let s = &mut self.streams[i];
+        let id = s.id;
+        let Some(all) = all else { return self.reset_stream(id, Code::Calm, ev) };
+        match answer(all, s.bare) {
+            Some((status, ..)) if status < 200 && status != 101 && !ends => self.spend(1),
+            Some((status, headers, left)) if status >= 200 && (!ends || left.unwrap_or(0) == 0 || s.bare) => {
+                (s.heard, s.left, s.receiving) = (true, left, !ends);
+                ev.push(Event::Answer { id, status, headers, ends });
+                self.settle(id);
+                Ok(())
+            }
+            _ => self.reset_stream(id, Code::Protocol, ev),
+        }
+    }
+
     fn settings(&mut self, f: Frame) -> Result<(), Code> {
         if f.has(ACK) {
             f.exactly(0)?;
@@ -398,12 +457,16 @@ impl Conn {
         if f.payload.len() % 6 != 0 {
             return Err(Code::FrameSize);
         }
-        self.settled = true;
+        if !std::mem::replace(&mut self.settled, true) {
+            self.most = usize::MAX;
+        }
         for s in f.payload.chunks_exact(6) {
             let v = be32(&s[2..]);
             match u16::from_be_bytes([s[0], s[1]]) {
                 HEADER_TABLE_SIZE => self.enc.resize(TABLE.min(v as usize)),
+                ENABLE_PUSH if self.client && v > 0 => return Err(Code::Protocol),
                 ENABLE_PUSH | NO_RFC7540_PRIORITIES if v > 1 => return Err(Code::Protocol),
+                MAX_CONCURRENT_STREAMS => self.most = v as usize,
                 INITIAL_WINDOW_SIZE => {
                     let more = v as i64 - self.window;
                     self.window += more;
@@ -478,6 +541,8 @@ impl Conn {
             _ if id % 2 == 0 || id > self.last => Standing::Idle,
             _ => match self.closed.iter().rev().find(|c| c.0 == id) {
                 Some((_, true)) => Standing::Ours,
+                // (a client leaves no stream out: it is closed long ago)
+                None if self.client => Standing::Ours,
                 c => Standing::Closed { known: c.is_some() },
             },
         }
@@ -490,14 +555,15 @@ impl Conn {
         }
     }
 
-    /// Work without use: a client that asks for too much of it is sent away.
+    /// Work without use: whoever asks for too much of it is sent away.
     fn spend(&mut self, n: u32) -> Result<(), Code> {
         self.calm -= n as f64;
         if self.calm < 0.0 { Err(Code::Calm) } else { Ok(()) }
     }
 
     fn go_away(&mut self, code: Code) {
-        let last = if code == Code::None { self.accept } else { self.last.min(self.accept) };
+        // (a server opens no streams)
+        let last = if self.client { 0 } else if code == Code::None { self.accept } else { self.last.min(self.accept) };
         put_frame(&mut self.out, GOAWAY, 0, 0, &[last.to_be_bytes(), (code as u32).to_be_bytes()].concat());
     }
 
@@ -529,7 +595,7 @@ impl Conn {
         self.remember(id, ours);
     }
 
-    /// A fault of the client on this stream.
+    /// A fault of the other side on this stream.
     fn reset_stream(&mut self, id: u32, code: Code, ev: &mut Vec<Event>) -> Result<(), Code> {
         self.reset(id, code);
         ev.push(Event::Reset { id, code });
@@ -557,7 +623,7 @@ impl Conn {
         }
     }
 
-    /// `n` bytes of a body have been used: the client may send as many more.
+    /// `n` bytes of a body have been used: as many more may come.
     pub fn consumed(&mut self, id: u32, n: usize) {
         self.credit(n as i64);
         let half = self.lim.stream_window as i64 / 2;
@@ -568,6 +634,28 @@ impl Conn {
             s.recv += more;
             put_window(&mut self.out, id, more);
         }
+    }
+
+    /// Whether a client may open one more stream now; an error if never again.
+    pub fn room(&self) -> Result<bool, Denied> {
+        if !self.client || self.failed.is_some() || self.leaving || self.parted.is_some() || self.last >= ID_MAX {
+            return Err(Denied::Gone);
+        }
+        Ok(self.streams.iter().filter(|s| s.open).count() < self.most.min(self.lim.streams as usize))
+    }
+
+    /// Opens a stream, if there is [`Conn::room`]: its id, and the length its content-length promises. `ends`: there is no body,
+    /// else it is offered as that of an answer.
+    pub fn request(&mut self, c: Call, ends: bool) -> Result<(u32, Option<u64>), Denied> {
+        if !self.room()? {
+            return Err(Denied::Misuse);
+        }
+        let (fields, length) = call(c).filter(|(_, l)| !ends || l.unwrap_or(0) == 0).ok_or(Denied::Misuse)?;
+        let id = if self.last == 0 { 1 } else { self.last + 2 };
+        self.last = id;
+        let s = Stream::new(id, self.lim.stream_window, self.window, self.clock);
+        self.streams.push(Stream { held: true, heard: false, bare: c.method == "HEAD", head: Some(fields), answered: true, ends, ..s });
+        Ok((id, length))
     }
 
     /// Asks for the body of a request that waits for it (`Expect: 100-continue`), before the answer.
@@ -604,25 +692,30 @@ impl Conn {
         Ok(())
     }
 
-    /// Something offered, or the end of the answer, still waits to be sent.
+    /// Something offered, or the end of the body, still waits to be sent.
     pub fn waits(&self, id: u32) -> bool {
         matches!(self.standing(id), Standing::Open(i) if self.streams[i].offered > 0 || self.streams[i].ends && !self.streams[i].done)
     }
 
     pub fn reset(&mut self, id: u32, code: Code) {
         if let Standing::Open(i) = self.standing(id) {
-            put_rst(&mut self.out, id, code);
+            // (a request that has not gone out is just forgotten)
+            if !self.client || self.streams[i].head.is_none() {
+                put_rst(&mut self.out, id, code);
+            }
             self.close(i, true);
         }
     }
 
-    /// Whoever answers the request is done with it, and with all it has offered; an answer that is not complete breaks off.
+    /// Whoever answers the request, or has asked, is done with it, and with all it has offered; what is not complete breaks off.
     pub fn release(&mut self, id: u32) {
         let Ok(i) = self.streams.binary_search_by_key(&id, |s| s.id) else { return };
         let s = &mut self.streams[i];
         s.held = false;
         if !s.open {
             self.streams.remove(i);
+        } else if self.client {
+            self.reset(id, Code::Cancel);
         } else if !s.ends || s.offered > 0 {
             self.reset(id, Code::Internal);
         } else {
@@ -674,6 +767,9 @@ impl Conn {
         s.done = s.ends && s.offered == 0;
         let id = s.id;
         put_headers(out, id, &block, s.done);
+        if s.done {
+            self.whole.push(id);
+        }
         self.settle(id);
     }
 
@@ -691,23 +787,39 @@ impl Conn {
             .map(|(i, _)| i)
     }
 
-    /// To learn whether the client is still there: it must answer.
+    /// The streams that needed no turn of their own, since this was last called: their end went out with their head.
+    pub fn whole(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.whole)
+    }
+
+    /// To learn whether the other side is still there: it must answer.
     pub fn ping(&mut self) {
         put_frame(&mut self.out, PING, 0, 0, &[0; 8]);
     }
 
-    /// Ends the connection in peace: the client is told to open no more streams, those that are open are answered.
+    /// Ends the connection in peace: no more streams are opened, those that are open are answered.
     pub fn leave(&mut self) {
         if !self.leaving && self.failed.is_none() {
             self.leaving = true;
             self.go_away(Code::None);
-            put_frame(&mut self.out, PING, 0, 0, &LEAVING);
+            if !self.client {
+                put_frame(&mut self.out, PING, 0, 0, &LEAVING);
+            }
         }
     }
 
-    /// The error the connection has died of; what [`Conn::turn`] still gives says so to the client.
+    /// The error the connection has died of; what [`Conn::turn`] still gives says so to the other side.
     pub fn failed(&self) -> Option<Code> {
         self.failed
+    }
+
+    /// The other side has announced the end, and why.
+    pub fn parted(&self) -> Option<Code> {
+        self.parted
+    }
+
+    pub fn is_client(&self) -> bool {
+        self.client
     }
 
     /// No stream is open.
@@ -717,6 +829,6 @@ impl Conn {
 
     /// Nothing will come any more.
     pub fn over(&self) -> bool {
-        self.failed.is_some() || self.idle() && (self.client_leaves || self.accept != ID_MAX)
+        self.failed.is_some() || self.idle() && (self.parted.is_some() || self.accept != ID_MAX || self.client && self.leaving)
     }
 }

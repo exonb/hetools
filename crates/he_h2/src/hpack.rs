@@ -253,11 +253,11 @@ impl Encoder {
     }
 }
 
-/// For a field of an answer.
+/// For a field of a request or an answer.
 pub fn keep(name: &str) -> Keep {
     match name {
         "set-cookie" | "cookie" | "authorization" | "proxy-authorization" => Keep::Never,
-        "content-length" | "content-range" | "content-disposition" | "etag" | "last-modified" | "date" | "age" | "expires" | "location" => Keep::No,
+        ":path" | "content-length" | "content-range" | "content-disposition" | "etag" | "last-modified" | "date" | "age" | "expires" | "location" => Keep::No,
         _ => Keep::Yes,
     }
 }

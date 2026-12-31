@@ -101,3 +101,79 @@ fn ends_and_datagrams() {
     drop(server);
     assert!(matches!(c.ended(Duration::from_secs(5)), Some(End::There { .. })));
 }
+
+/// MB/s of one stream that is full in both directions, each way. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "a measurement"]
+fn speed() {
+    let lim = Config { stream_window: 16 << 20, conn_window: 32 << 20, send_buffer: 8 << 20, mtu: std::env::var("MTU").map_or(1452, |s| s.parse().unwrap()), ..Config::default() };
+    let (_server, news, at) = listen(lim);
+    let here = Socket::new(UdpSocket::bind("127.0.0.1:0").unwrap(), lim, None, None, Plain::default).unwrap();
+    let c = Session(here.connect(&client(), at, Vec::new()));
+    c.connected().unwrap();
+    let s = news.recv().unwrap();
+    let time = Duration::from_secs(3);
+    for both in [false, true] {
+        let (mut co, mut ci) = c.open().unwrap();
+        co.write_all(b"x").unwrap();
+        let (so, mut si) = s.accept().unwrap();
+        let fill = |mut o: crate::Sender| {
+            let (d, t) = (vec![7; 1 << 16], Instant::now());
+            while t.elapsed() < time {
+                o.write_all(&d).unwrap();
+            }
+            o.finish().unwrap();
+        };
+        let drain = |i: &mut crate::Receiver| {
+            let (mut d, mut n) = (vec![0; 1 << 18], 0);
+            loop {
+                match i.read(&mut d).unwrap() {
+                    0 => break n,
+                    k => n += k,
+                }
+            }
+        };
+        let rates: Vec<f64> = std::thread::scope(|scope| {
+            scope.spawn(move || fill(co));
+            if both {
+                scope.spawn(move || fill(so.unwrap()));
+            } else {
+                so.unwrap().finish().unwrap();
+            }
+            let t = Instant::now();
+            let all = [scope.spawn(|| drain(&mut si)), scope.spawn(|| drain(&mut ci))].map(|h| h.join().unwrap());
+            all.iter().map(|n| *n as f64 / 1e6 / t.elapsed().as_secs_f64()).collect()
+        });
+        let g = c.0.lock();
+        println!("both ways {both}: {rates:.0?} MB/s, window {}, rtt {:?}, mtu {}", g.conn.window.size, g.conn.rtt(), g.conn.mtu());
+    }
+}
+
+/// Many at once and one by one, for both families: the same datagrams come out.
+#[test]
+fn batches() {
+    use crate::socket::Udp;
+    for any in ["127.0.0.1:0", "[::1]:0"] {
+        let Ok(b) = UdpSocket::bind(any) else { continue };
+        b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (a, b) = (Udp::new(UdpSocket::bind(any).unwrap()), Udp::new(b));
+        let (from, to) = (a.socket.local_addr().unwrap(), b.socket.local_addr().unwrap());
+        for (n, size) in [(1, 1200), (1200, 1200), (40 * 1452, 1452), (10 * 1000 + 1, 1000), (7 * 1200 + 1199, 1200)] {
+            for round in 0..2 {
+                let d = Dice(n as u64 + round).bytes(n);
+                if round == 0 {
+                    a.send(&d, size, to);
+                } else {
+                    d.chunks(size).for_each(|d| a.send(d, size, to));
+                }
+                let (mut got, mut buf) = (Vec::new(), vec![0; 1 << 16]);
+                while got.len() < n {
+                    let (n, one, f) = b.receive(&mut buf).unwrap();
+                    assert!(f == from && buf[..n].chunks(one).all(|x| x.len() == size || x.len() == d.len() % size), "{n} by {one}");
+                    got.extend_from_slice(&buf[..n]);
+                }
+                assert!(got == d && !b.more(), "{n} {size}");
+            }
+        }
+    }
+}

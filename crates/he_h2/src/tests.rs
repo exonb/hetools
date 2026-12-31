@@ -1,5 +1,6 @@
 #[path = "../../he_crypt/src/testing/kept.rs"]
 mod kept;
+mod client;
 
 use crate::coding::*;
 use crate::frame::*;
@@ -281,6 +282,7 @@ fn owned(e: Event) -> String {
     match e {
         Event::Request { id, ask, ends } => format!("request {id} {} {} {ends}", ask.head.method, ask.head.path),
         Event::Data { id, data, ends } => format!("data {id} {} {ends}", String::from_utf8_lossy(data)),
+        Event::Answer { id, status, ends, .. } => format!("answer {id} {status} {ends}"),
         Event::Reset { id, code } => format!("reset {id} {code:?}"),
     }
 }
@@ -628,6 +630,7 @@ fn serve_anyway(b: &[u8], cut: usize) {
                 Event::Request { id, .. } => asked.push(id),
                 Event::Data { id, data, .. } => c.conn.consumed(id, data.len()),
                 Event::Reset { id, .. } => c.conn.release(id),
+                Event::Answer { .. } => panic!("an answer at a server"),
             }
         }
         for id in asked {

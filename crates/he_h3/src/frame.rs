@@ -5,6 +5,7 @@ pub const DATA: u64 = 0;
 pub const HEADERS: u64 = 1;
 pub const CANCEL_PUSH: u64 = 3;
 pub const SETTINGS: u64 = 4;
+pub const PUSH_PROMISE: u64 = 5;
 pub const GOAWAY: u64 = 7;
 pub const MAX_PUSH: u64 = 0xd;
 pub const PRIORITY: u64 = 0xf0700;

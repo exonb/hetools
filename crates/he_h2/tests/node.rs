@@ -1,8 +1,8 @@
-//! The HTTP/2 client of Node against the driver, in the clear with prior knowledge. Skipped where there is no Node.
-use he_h2::{serve, Ask, Body, Limits, Reply};
-use std::io::{self, Read, Write};
-use std::net::TcpListener;
-use std::process::Command;
+//! The HTTP/2 of Node against the driver, its client and its server, in the clear with prior knowledge. Skipped where there is no Node.
+use he_h2::{serve, Ask, Body, Call, Client, Limits, Reply};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 fn site(ask: Ask, mut body: Body, reply: Reply) -> io::Result<()> {
@@ -68,4 +68,53 @@ fn node_gets_what_it_asks_for() {
     let (said, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let end = server.join().unwrap();
     assert!(out.status.success() && said.trim_end().ends_with("fine") && end.is_ok(), "{said}{err}{end:?}");
+}
+
+#[test]
+fn node_answers() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/server.mjs");
+    let Ok(mut node) = Command::new("node").arg(script).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else { return eprintln!("no Node: skipped") };
+    let mut port = String::new();
+    BufReader::new(node.stdout.take().unwrap()).read_line(&mut port).unwrap();
+    let s = TcpStream::connect(format!("127.0.0.1:{}", port.trim())).unwrap();
+    s.set_nodelay(true).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let client = &Client::new(s.try_clone().unwrap(), s, Limits::fast()).unwrap();
+    let call = |method, path| Call { method, scheme: "http", authority: "x.org", path, headers: &[("x-a", "b")] };
+    let text = |method, path| {
+        let mut a = client.ask(call(method, path))?.wait()?;
+        let mut s = String::new();
+        a.body.read_to_string(&mut s).map(|_| (a.status, s))
+    };
+    assert_eq!(text("GET", "/x?y=z").unwrap(), (404, "x.org b".into()));
+    assert_eq!(text("GET", "/reset").unwrap_err().kind(), ErrorKind::ConnectionRefused);
+    // more than Node takes at a time, some of them large, both ways at once
+    let up: &[u8] = &(0..5_000_000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    std::thread::scope(|t| {
+        for i in 0..80 {
+            t.spawn(move || {
+                let up = if i % 20 == 0 { up } else { &up[..i * 100] };
+                let (mut o, answer) = client.request(call("POST", "/echo")).unwrap();
+                std::thread::scope(|t| {
+                    t.spawn(move || o.write_all(up).and_then(|()| o.finish()).unwrap());
+                    let mut a = answer.wait().unwrap();
+                    let mut back = Vec::new();
+                    a.body.read_to_end(&mut back).unwrap();
+                    assert!(back == up && a.header("x-method") == "POST" && a.headers.iter().filter(|h| h.0 == "set-cookie").count() == 2);
+                });
+                assert_eq!(client.ask(call("GET", "/x")).unwrap().wait().unwrap().status, 404);
+            });
+        }
+    });
+    let (mut o, sum) = client.request(call("POST", "/sum")).unwrap();
+    o.write_all(up).and_then(|()| o.finish()).unwrap();
+    let mut n = String::new();
+    sum.wait().unwrap().body.read_to_string(&mut n).unwrap();
+    assert_eq!(n, "5000000");
+    // it takes leave, and the next one is told so
+    assert_eq!(text("GET", "/leave").unwrap(), (200, "bye".into()));
+    let said = std::iter::repeat_with(|| text("GET", "/x")).find_map(Result::err).unwrap();
+    assert!(matches!(said.kind(), ErrorKind::ConnectionAborted | ErrorKind::ConnectionRefused), "{said}");
+    drop(node.stdin.take());
+    assert!(node.wait().unwrap().success());
 }

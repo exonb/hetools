@@ -235,7 +235,7 @@ impl Conn {
 
     /// Whether the window and the pace allow a datagram.
     fn may_send(&mut self, now: Instant, len: usize) -> bool {
-        if self.window.flight + len as u64 > self.window.size {
+        if !self.window.fits(len) {
             return false;
         }
         match self.window.pace(now, len, &self.rtt) {

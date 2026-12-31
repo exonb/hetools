@@ -27,7 +27,7 @@ pub const fn datagrams(id: u64) -> u64 {
 #[derive(Default)]
 struct One {
     accepted: bool,
-    /// opened by the client and not yet taken: both ways, one way
+    /// opened by the other side and not yet taken: both ways, one way
     arrived: [VecDeque<u64>; 2],
     datagrams: VecDeque<Vec<u8>>,
     waiting: usize,
@@ -108,7 +108,14 @@ impl Sessions {
         self.all.remove(&id).is_some_and(|s| s.accepted)
     }
 
-    /// The next stream that the client has opened.
+    /// The server has said yes.
+    pub fn confirm(&mut self, id: u64) {
+        if let Some(s) = self.all.get_mut(&id) {
+            s.accepted = true;
+        }
+    }
+
+    /// The next stream that the other side has opened.
     pub fn accept(&mut self, id: u64, one_way: bool) -> Option<u64> {
         self.all.get_mut(&id)?.arrived[one_way as usize].pop_front()
     }
@@ -179,9 +186,7 @@ impl State {
             return Err(Denied::Gone);
         }
         self.respond(c, id, 200, &vec![("sec-webtransport-http3-draft".into(), "draft02".into())], false)?;
-        if let Some(s) = self.sessions.all.get_mut(&id) {
-            s.accepted = true;
-        }
+        self.sessions.confirm(id);
         self.on_session(c, id);
         Ok(())
     }
@@ -242,7 +247,7 @@ impl State {
         }
     }
 
-    /// The session is over, by the client: its streams go with it.
+    /// The session is over: its streams go with it.
     pub(crate) fn end_session(&mut self, c: &mut Conn, id: u64, code: u32, why: String) {
         let Some(s) = self.sessions.all.get_mut(&id).filter(|s| s.ended.is_none()) else { return };
         s.ended = Some((code, why));
@@ -274,7 +279,7 @@ impl State {
         self.end_session(c, id, code, why.to_string());
     }
 
-    /// A stream of this side for the session; None: the client allows none for now.
+    /// A stream of this side for the session; None: the other side allows none for now.
     pub fn open(&mut self, c: &mut Conn, session: u64, one_way: bool) -> Option<u64> {
         let s = self.sessions.all.get_mut(&session).filter(|s| s.ended.is_none())?;
         let id = c.open(!one_way)?;

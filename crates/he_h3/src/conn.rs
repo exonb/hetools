@@ -1,12 +1,12 @@
-//! The protocol of one connection over the streams of [`he_quic::Conn`], without I/O and without waiting.
+//! The protocol of one connection, of either side, over the streams of [`he_quic::Conn`], without I/O and without waiting.
 use crate::frame::{self, *};
-use crate::message::{ask, is_field, is_trailer, priority, NAMED, SILENT};
+use crate::message::{answer, ask, is_field, is_trailer, priority, NAMED, SILENT};
 use crate::qpack;
-use crate::sessions::Sessions;
+use crate::sessions::{Sessions, CREDIT};
 use crate::types::{code, Limits};
 use he_h2::{Ask, Denied, Fields, Priority};
 use he_quic::coding::{put, take};
-use he_quic::{Broken, Conn, Event};
+use he_quic::{Broken, Conn, End, Event};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
@@ -27,7 +27,7 @@ enum Phase {
     Broken,
 }
 
-/// A stream that the client has opened for a request.
+/// A stream for a request: at the server what comes is the request, at the client the answer.
 struct Request {
     phase: Phase,
     /// the frame that is being read: its kind and what is left of it
@@ -42,13 +42,47 @@ struct Request {
     bare: bool,
     /// the client waits to be told to send the body
     go_on: bool,
+    /// the head of what this side has to say was sent, and its end
     answered: bool,
-    /// the end of the answer was given
     ends: bool,
-    /// a handler has it
+    /// a handler has it, or whoever has asked
     held: bool,
     /// the client has given it up
     lost: bool,
+    /// client: the answer has begun
+    reply: Option<(u16, Fields)>,
+    /// client: the server has not looked at it
+    refused: bool,
+}
+
+impl Request {
+    fn new() -> Request {
+        Request {
+            phase: Phase::Head(false),
+            frame: None,
+            expects: None,
+            got: 0,
+            parked: None,
+            tunnel: false,
+            bare: false,
+            go_on: false,
+            answered: false,
+            ends: false,
+            held: false,
+            lost: false,
+            reply: None,
+            refused: false,
+        }
+    }
+}
+
+/// What has come of an answer.
+pub enum Reply {
+    Head(u16, Fields),
+    Wait,
+    /// it can be asked for again elsewhere
+    Refused,
+    Broken,
 }
 
 /// What can be read of a body.
@@ -82,9 +116,12 @@ enum Uni {
 }
 
 pub struct State {
+    client: bool,
     pub lim: Limits,
     /// the connection is over, or about to be
     pub over: bool,
+    /// how it ended
+    pub end: Option<End>,
     pub sessions: Sessions,
     /// requests for a handler, in the order they came
     pub ready: Vec<(u64, Ask)>,
@@ -94,7 +131,7 @@ pub struct State {
     uni: BTreeMap<u64, Uni>,
     /// the control stream, the encoder's and the decoder's are there
     have: [bool; 3],
-    /// the client's: datagrams, WebTransport
+    /// those of the other side: datagrams, WebTransport
     settings: Option<(bool, bool)>,
     max_push: u64,
     requests: BTreeMap<u64, Request>,
@@ -105,15 +142,17 @@ pub struct State {
     next: u64,
     /// requests from here on are turned away
     leaving: Option<u64>,
-    /// what is left of the client's allowance, and since when
+    /// what is left of the other side's allowance, and since when
     burst: (f64, Instant),
 }
 
 impl State {
-    pub fn new(lim: Limits) -> State {
+    pub fn new(client: bool, lim: Limits) -> State {
         State {
+            client,
             lim,
             over: false,
+            end: None,
             sessions: Sessions::default(),
             ready: Vec::new(),
             wake: Vec::new(),
@@ -152,8 +191,8 @@ impl State {
     }
 
     pub fn event(&mut self, c: &mut Conn, e: &Event) {
-        if let Event::Ended(_) = e {
-            self.over = true;
+        if let Event::Ended(end) = e {
+            (self.over, self.end) = (true, Some(end.clone()));
             self.ready.clear();
         }
         if self.over {
@@ -193,7 +232,7 @@ impl State {
         let Some(id) = c.open(false) else { return };
         self.control = Some(id);
         let mut s = vec![setting::FIELDS, self.lim.headers as u64];
-        if self.lim.websocket || self.lim.sessions > 0 {
+        if !self.client && (self.lim.websocket || self.lim.sessions > 0) {
             s.extend([setting::CONNECT, 1]);
         }
         if self.lim.sessions > 0 {
@@ -207,22 +246,10 @@ impl State {
     }
 
     fn opened(&mut self, id: u64) {
-        let r = Request {
-            phase: Phase::Head(false),
-            frame: None,
-            expects: None,
-            got: 0,
-            parked: None,
-            tunnel: false,
-            bare: false,
-            go_on: false,
-            answered: false,
-            ends: false,
-            held: false,
-            lost: false,
-        };
-        self.requests.insert(id, r);
-        self.next = self.next.max(id + 4);
+        self.requests.insert(id, Request::new());
+        if !self.client {
+            self.next = self.next.max(id + 4);
+        }
     }
 
     fn readable(&mut self, c: &mut Conn, id: u64) {
@@ -239,23 +266,31 @@ impl State {
         if reset {
             self.give_up(c, id);
         }
-        if self.sessions.has(id) {
+        // (at the client its answer has to come first)
+        if self.sessions.has(id) && !(self.client && self.is_early(id)) {
             return self.on_session(c, id);
         }
         if reset {
-            if self.requests.get(&id).is_some_and(|r| !r.held) {
-                self.drop_request(c, id, code::CANCELLED);
+            let refused = c.peek(id) == Err(Broken::Reset(code::REJECTED));
+            match self.requests.get_mut(&id) {
+                Some(r) if r.held => (r.phase, r.refused) = (Phase::Broken, refused),
+                _ => self.drop_request(c, id, code::CANCELLED),
             }
             return;
         }
-        if self.requests.get(&id).is_some_and(|r| matches!(r.phase, Phase::Head(_)) && r.parked.is_none()) {
+        if self.is_early(id) && self.requests.get(&id).is_some_and(|r| r.parked.is_none()) {
             self.on_head(c, id);
         }
     }
 
+    /// The head has not come yet.
+    fn is_early(&self, id: u64) -> bool {
+        self.requests.get(&id).is_some_and(|r| matches!(r.phase, Phase::Head(_)))
+    }
+
     /// The client breaks off a request that was not answered: that costs, once.
     fn give_up(&mut self, c: &mut Conn, id: u64) {
-        if self.requests.get_mut(&id).is_some_and(|r| !r.ends && !std::mem::replace(&mut r.lost, true)) {
+        if !self.client && self.requests.get_mut(&id).is_some_and(|r| !r.ends && !std::mem::replace(&mut r.lost, true)) {
             self.spend(c);
         }
     }
@@ -273,7 +308,8 @@ impl State {
 
     /// Its request is still to come.
     pub(crate) fn may_come(&self, id: u64) -> bool {
-        id >= self.next || self.requests.get(&id).is_some_and(|r| matches!(r.phase, Phase::Head(_)) || r.parked.is_some())
+        // (the client knows what it has asked for)
+        !self.client && (id >= self.next || self.is_early(id) || self.requests.get(&id).is_some_and(|r| r.parked.is_some()))
     }
 
     // ---- requests
@@ -294,6 +330,7 @@ impl State {
 
     /// The next part of a request stream. Whole frames of fields, pieces of data; what means nothing is passed over.
     fn part(&mut self, c: &mut Conn, id: u64) -> Part {
+        let theirs = (id & 1 == 0) != self.client;
         loop {
             let Some(r) = self.requests.get_mut(&id) else { return Part::Broken };
             let Ok((d, ends)) = c.peek(id) else { return Part::Broken };
@@ -305,7 +342,15 @@ impl State {
                         self.fail(c, code::FRAME, "a stream ends within a frame");
                         return Part::Broken;
                     }
-                    Next::Frame(SESSION_BIDI, session, n) if r.phase == Phase::Head(false) && self.lim.sessions > 0 => (n, Some(Part::Session(session))),
+                    Next::Frame(SESSION_BIDI, session, n) if theirs && r.phase == Phase::Head(false) && self.lim.sessions > 0 => (n, Some(Part::Session(session))),
+                    Next::Frame(..) if self.client && theirs => {
+                        self.fail(c, code::STREAM_CREATION, "a request of a server");
+                        return Part::Broken;
+                    }
+                    Next::Frame(PUSH_PROMISE, ..) if self.client => {
+                        self.fail(c, code::ID, "a push that was not allowed");
+                        return Part::Broken;
+                    }
                     Next::Frame(kind, len, n) => {
                         let good = match kind {
                             DATA => r.phase == Phase::Body,
@@ -357,7 +402,9 @@ impl State {
                 self.requests.remove(&id);
                 self.join(c, session, id);
             }
+            Part::Large if self.client => self.flaw(c, id, code::EXCESSIVE_LOAD),
             Part::Large => self.refuse(c, id, 431),
+            Part::Fields(b) if self.client => self.on_answer(c, id, &b),
             Part::Fields(b) => {
                 if self.leaving.is_some_and(|l| id >= l) || self.requests.values().filter(|r| r.held).count() >= self.lim.streams as usize {
                     return self.flaw(c, id, code::REJECTED);
@@ -377,6 +424,69 @@ impl State {
             Part::Data(_) | Part::Wait | Part::Broken => {}
         }
     }
+
+    fn on_answer(&mut self, c: &mut Conn, id: u64, b: &[u8]) {
+        let Some(r) = self.requests.get_mut(&id) else { return };
+        match qpack::decode(b, self.lim.headers as usize).map(|f| f.map(|f| answer(&f, r.bare))) {
+            Err(_) => self.fail(c, code::DECOMPRESSION, "fields that can not be read"),
+            Ok(None) => self.flaw(c, id, code::EXCESSIVE_LOAD),
+            Ok(Some(None | Some((101, ..)))) => self.flaw(c, id, code::MESSAGE),
+            // others may come before the one that counts
+            Ok(Some(Some((100..200, ..)))) => self.on_head(c, id),
+            Ok(Some(Some((status, fields, expects)))) => {
+                (r.phase, r.reply) = (Phase::Body, Some((status, fields)));
+                r.tunnel &= (200..300).contains(&status);
+                r.expects = expects.filter(|_| !r.tunnel);
+                if r.tunnel {
+                    self.sessions.confirm(id);
+                    self.on_session(c, id);
+                }
+            }
+        }
+    }
+
+    // ---- requests of this side
+
+    /// Whether a new request may be made; Some(false): not now.
+    pub fn may_ask(&self) -> Option<bool> {
+        (!self.over && self.leaving.is_none()).then_some(self.control.is_some())
+    }
+
+    /// The server's settings, once they are there: whether it can have sessions.
+    pub fn has_sessions(&self, c: &Conn) -> Option<bool> {
+        self.settings.map(|(datagrams, sessions)| datagrams && sessions && c.datagram_max().is_some())
+    }
+
+    /// Sends the head of a request; None: the server allows no more streams for now.
+    pub fn request(&mut self, c: &mut Conn, fields: &[(&str, &str)], ends: bool) -> Option<u64> {
+        let id = c.open(true)?;
+        let tunnel = fields.iter().any(|f| f.0 == ":protocol");
+        let r = Request { answered: true, ends, held: true, tunnel, bare: fields.contains(&(":method", "HEAD")), ..Request::new() };
+        self.requests.insert(id, r);
+        if tunnel {
+            self.sessions.add(id);
+        }
+        let p = fields.iter().find(|f| f.0 == "priority").map_or(SILENT, |f| priority(f.1, NAMED));
+        c.prioritize(id, p.urgency, p.incremental);
+        put_fields(c, id, fields.iter().copied());
+        if ends {
+            let _ = c.finish(id);
+        }
+        c.keep_alive(true);
+        Some(id)
+    }
+
+    pub fn reply(&mut self, id: u64) -> Reply {
+        let Some(r) = self.requests.get_mut(&id) else { return Reply::Broken };
+        match r.reply.take() {
+            Some((status, fields)) => Reply::Head(status, fields),
+            None if r.refused => Reply::Refused,
+            None if matches!(r.phase, Phase::Head(_)) && !self.over => Reply::Wait,
+            None => Reply::Broken,
+        }
+    }
+
+    // ---- requests of the client
 
     fn on_ask(&mut self, c: &mut Conn, id: u64, a: Ask, expects: Option<u64>) {
         let Some(r) = self.requests.get_mut(&id) else { return };
@@ -421,7 +531,7 @@ impl State {
     fn refuse(&mut self, c: &mut Conn, id: u64, status: u16) {
         let Some(r) = self.requests.get_mut(&id) else { return };
         (r.phase, r.answered, r.ends) = (Phase::Over, true, true);
-        put_fields(c, id, status, &[]);
+        put_status(c, id, status, &[]);
         let _ = c.finish(id);
         c.stop(id, code::NO_ERROR);
         self.drop_request(c, id, code::NO_ERROR);
@@ -483,7 +593,7 @@ impl State {
     pub fn go_on(&mut self, c: &mut Conn, id: u64) {
         if let Some(r) = self.requests.get_mut(&id).filter(|r| !r.answered && !r.ends) {
             if std::mem::take(&mut r.go_on) {
-                put_fields(c, id, 100, &[]);
+                put_status(c, id, 100, &[]);
             }
         }
     }
@@ -501,14 +611,14 @@ impl State {
         }
         r.answered = true;
         r.ends = ends || r.bare || matches!(status, 204 | 304);
-        put_fields(c, id, status, fields);
+        put_status(c, id, status, fields);
         if r.ends {
             let _ = c.finish(id);
         }
         Ok(!r.ends)
     }
 
-    /// Takes the next piece of an answer's body, as much as there is room for. 0: none now, the stream will be woken.
+    /// Takes the next piece of a body, as much as there is room for. 0: none now, the stream will be woken.
     pub fn write(&mut self, c: &mut Conn, id: u64, d: &[u8]) -> Result<usize, Denied> {
         // with less room it is better to wait than to cut the body into crumbs
         const LEAST: usize = 1200;
@@ -532,7 +642,7 @@ impl State {
         c.finish(id).map_err(|_| Denied::Gone)
     }
 
-    /// The answer breaks off.
+    /// What this side sends breaks off.
     pub fn reset(&mut self, c: &mut Conn, id: u64, code: u64) {
         if let Some(r) = self.requests.get_mut(&id) {
             r.ends = true;
@@ -540,18 +650,29 @@ impl State {
         }
     }
 
+    /// Nobody will read any more: a client says so at once, and before the answer has begun gives up all of it.
+    pub fn unread(&mut self, c: &mut Conn, id: u64) {
+        if self.client {
+            c.stop(id, code::CANCELLED);
+            if self.is_early(id) {
+                self.reset(c, id, code::CANCELLED);
+            }
+        }
+    }
+
     /// Whoever had the request is done with it.
     pub fn release(&mut self, c: &mut Conn, id: u64) {
         self.end_session(c, id, 0, String::new());
+        // (a body that nobody wants is no fault of the client)
+        let codes = if self.client { [code::CANCELLED; 2] } else { [code::NO_ERROR, code::INTERNAL] };
         if self.sessions.remove(id) {
             // (a browser that is asked to stop here takes that for an error)
             self.requests.remove(&id);
             self.linger.insert(id);
             self.on_linger(c, id);
         } else {
-            // (a body that nobody wants is no fault of the client)
-            c.stop(id, code::NO_ERROR);
-            self.drop_request(c, id, code::INTERNAL);
+            c.stop(id, codes[0]);
+            self.drop_request(c, id, codes[1]);
         }
         c.keep_alive(self.requests.values().any(|r| r.held));
         self.leave_if_idle(c);
@@ -568,11 +689,12 @@ impl State {
 
     // ---- the end
 
-    /// Tells the client that no new request will be answered; the connection ends after the last one that is there.
+    /// Tells the other side that there will be no more requests; the connection ends after the last one that is there.
     pub fn leave(&mut self, c: &mut Conn) {
         if self.leaving.is_some() || self.over {
             return;
         }
+        // (of a client it names a push, and there is none)
         self.leaving = Some(self.next);
         if let Some(id) = self.control {
             let mut o = Vec::new();
@@ -626,6 +748,7 @@ impl State {
                         stream::CONTROL => 0,
                         stream::ENCODER => 1,
                         stream::DECODER => 2,
+                        stream::PUSH if self.client => return self.fail(c, code::ID, "a push that was not allowed"),
                         stream::PUSH => return self.fail(c, code::STREAM_CREATION, "a client that pushes"),
                         _ => {
                             self.uni.remove(&id);
@@ -694,12 +817,29 @@ impl State {
                 }
                 let parked: Vec<u64> = self.requests.iter().filter(|r| r.1.parked.is_some()).map(|r| *r.0).collect();
                 parked.into_iter().for_each(|id| self.unpark(c, id));
+                self.wake.push(CREDIT);
                 return Ok(());
+            }
+            GOAWAY if self.client => {
+                let id = one()?;
+                if id & 3 != 0 || self.leaving.is_some_and(|l| id > l) {
+                    return Err((code::ID, "no request, or a later one than before"));
+                }
+                self.leaving = Some(id);
+                let late: Vec<u64> = self.requests.range(id..).filter(|r| r.0 & 1 == 0).map(|r| *r.0).collect();
+                for id in late {
+                    self.end_session(c, id, 0, String::new());
+                    if let Some(r) = self.requests.get_mut(&id) {
+                        r.refused = matches!(r.phase, Phase::Head(_));
+                        self.flaw(c, id, code::CANCELLED);
+                    }
+                }
+                self.wake.push(CREDIT);
             }
             GOAWAY => {
                 one()?;
             }
-            MAX_PUSH => {
+            MAX_PUSH if !self.client => {
                 let n = one()?;
                 if n < self.max_push {
                     return Err((code::ID, "fewer pushes than before"));
@@ -707,7 +847,7 @@ impl State {
                 self.max_push = n;
             }
             CANCEL_PUSH | PRIORITY_PUSH => return Err((code::ID, "a push that never was")),
-            PRIORITY => {
+            PRIORITY if !self.client => {
                 let id = take(&mut b).ok_or((code::FRAME, "a frame of a wrong length"))?;
                 if id & 3 != 0 {
                     return Err((code::ID, "a priority for what is no request"));
@@ -730,7 +870,7 @@ impl State {
     }
 }
 
-/// The client's settings, as far as they matter: whether it takes datagrams, whether it knows WebTransport.
+/// Settings, as far as they matter: whether datagrams are taken, whether the other side knows WebTransport.
 fn settings(mut b: &[u8]) -> Result<(bool, bool), (u64, &'static str)> {
     let mut all = BTreeMap::new();
     while !b.is_empty() {
@@ -744,9 +884,13 @@ fn settings(mut b: &[u8]) -> Result<(bool, bool), (u64, &'static str)> {
     Ok((on(setting::DATAGRAM) || on(setting::DATAGRAM_04), on(setting::WEBTRANSPORT)))
 }
 
-fn put_fields(c: &mut Conn, id: u64, status: u16, fields: &[(String, String)]) {
-    let (mut block, mut o, status) = (Vec::new(), Vec::new(), status.to_string());
-    qpack::encode([(":status", &*status)].into_iter().chain(fields.iter().map(|f| (&*f.0, &*f.1))), &mut block);
+fn put_status(c: &mut Conn, id: u64, status: u16, fields: &[(String, String)]) {
+    put_fields(c, id, [(":status", &*status.to_string())].into_iter().chain(fields.iter().map(|f| (&*f.0, &*f.1))));
+}
+
+fn put_fields<'a>(c: &mut Conn, id: u64, fields: impl Iterator<Item = (&'a str, &'a str)>) {
+    let (mut block, mut o) = (Vec::new(), Vec::new());
+    qpack::encode(fields, &mut block);
     put_frame(&mut o, HEADERS, &block);
     // (if the stream is dead the next step will tell)
     let _ = c.push(id, &o);

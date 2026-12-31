@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 /// the grain of timers
 pub const GRAIN: Duration = Duration::from_millis(1);
 const FIRST_RTT: Duration = Duration::from_millis(333);
+/// packets that are worth a burst
+const MANY: f64 = 32.0;
 /// packets that may overtake one before it counts as lost
 const OVERTAKEN: u64 = 3;
 /// so many probe timeouts long nothing arrived: the way is jammed
@@ -63,13 +65,15 @@ pub struct Window {
     /// bytes that may go at once
     tokens: f64,
     filled: Option<Instant>,
+    /// nothing goes until there is room for a good part again: so datagrams go, and are acknowledged, many at a time
+    rests: bool,
 }
 
 impl Window {
     pub fn new(mtu: usize) -> Window {
         let mtu = mtu as u64;
         let size = (10 * mtu).min(14720.max(2 * mtu));
-        Window { size, slow_until: u64::MAX, flight: 0, recovery: None, acked: 0, mtu, tokens: size as f64, filled: None }
+        Window { size, slow_until: u64::MAX, flight: 0, recovery: None, acked: 0, mtu, tokens: size as f64, filled: None, rests: false }
     }
 
     pub fn set_mtu(&mut self, mtu: usize) {
@@ -121,9 +125,21 @@ impl Window {
         let since = now.saturating_duration_since(*self.filled.get_or_insert(now)).as_secs_f64();
         self.tokens = (self.tokens + since * rate).min(most);
         self.filled = Some(now);
-        let missing = len as f64 - self.tokens;
+        // half a millisecond's worth
+        let enough = if self.rests { (rate * 0.0005).min(MANY * self.mtu as f64).max(len as f64) } else { len as f64 };
+        let missing = enough - self.tokens;
         // (less than a byte would be no time at all)
-        if missing < 1.0 { Ok(()) } else { Err(now + Duration::from_secs_f64(missing / rate).max(Duration::from_micros(1))) }
+        self.rests = missing >= 1.0;
+        if !self.rests { Ok(()) } else { Err(now + Duration::from_secs_f64(missing / rate).max(Duration::from_micros(1))) }
+    }
+
+    /// Whether a packet of `len` bytes fits.
+    pub fn fits(&mut self, len: usize) -> bool {
+        let left = self.size.saturating_sub(self.flight);
+        let enough = if self.rests { (self.size / 8).min(MANY as u64 * self.mtu) } else { 0 };
+        let good = left >= enough.max(len as u64);
+        self.rests |= !good;
+        good
     }
 
     pub fn sent(&mut self, len: usize) {

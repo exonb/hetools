@@ -1,8 +1,7 @@
-//! WebTransport for handlers: a session, its streams and datagrams.
+//! WebTransport for programs, the same at both sides: a session, its streams and datagrams.
 use crate::conn::State;
-use crate::serve::{app_code, denied, gone, with, Hold, Site};
+use crate::shared::{app_code, gone, with, Hold, Site};
 use crate::sessions::{arrivals, code_to_wire, datagrams, CREDIT};
-use he_h2::Denied;
 use he_quic::{Broken, Conn, Link, Refused};
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::sync::Arc;
@@ -36,7 +35,7 @@ impl Session {
                 return Err(Error::new(ErrorKind::ConnectionAborted, format!("the session is over: {code} {why:?}")));
             }
             if g.app.h3.over {
-                return Err(gone());
+                return Err(gone(&g.app.h3));
             }
             g = g.wait(key, None);
         }
@@ -47,7 +46,7 @@ impl Session {
         (SendStream(half.clone()), RecvStream(half))
     }
 
-    /// The next stream both ways that the client opens.
+    /// The next stream both ways that the other side opens.
     pub fn accept(&self) -> Result<(SendStream, RecvStream)> {
         let s = self.0.id;
         self.until(arrivals(s), |h, _| h.sessions.accept(s, false)).map(|id| self.halves(id))
@@ -60,7 +59,7 @@ impl Session {
         Ok(RecvStream(Arc::new(Half { link: self.0.link.clone(), session: s, id })))
     }
 
-    /// Opens a stream; waits until the client allows one more.
+    /// Opens a stream; waits until the other side allows one more.
     pub fn open(&self) -> Result<(SendStream, RecvStream)> {
         self.until(CREDIT, |h, c| h.open(c, self.0.id, false)).map(|id| self.halves(id))
     }
@@ -158,7 +157,7 @@ impl Write for SendStream {
         let mut g = link.lock();
         loop {
             if g.app.h3.over {
-                return Err(gone());
+                return Err(gone(&g.app.h3));
             }
             match g.conn.write(*id, b).map_err(broken)? {
                 0 if !b.is_empty() => g = g.wait(*id, None),
@@ -172,7 +171,7 @@ impl Write for SendStream {
     }
 }
 
-/// The receiving half. Dropped before the end, the client is asked to stop.
+/// The receiving half. Dropped before the end, the other side is asked to stop.
 pub struct RecvStream(Arc<Half>);
 
 impl RecvStream {
@@ -194,8 +193,7 @@ impl Read for RecvStream {
         loop {
             match g.conn.read(*id, b) {
                 Ok(Some(n)) => return Ok(n),
-                _ if g.app.h3.over => return Err(gone()),
-                Err(Broken::Gone) => return Err(denied(Denied::Gone)),
+                _ if g.app.h3.over => return Err(gone(&g.app.h3)),
                 Err(e) => return Err(broken(e)),
                 Ok(None) => g = g.wait(*id, None),
             }

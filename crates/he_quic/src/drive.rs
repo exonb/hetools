@@ -1,8 +1,9 @@
 //! Connections on one UDP socket. One thread receives, one keeps the time; whoever changes a connection sends what follows from it.
 use crate::conn::Conn;
 use crate::endpoint::{Endpoint, Route};
-use crate::socket::prepare;
-use crate::types::{Config, Event};
+use crate::packet::LONG;
+use crate::socket::{Udp, MANY, MOST};
+use crate::types::{Config, Event, CID};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::io::{ErrorKind, Result};
@@ -14,6 +15,9 @@ use std::time::{Duration, Instant};
 
 /// condition variables may wake so much too late: the rest is slept, which is more exact
 const LATE: Duration = Duration::from_millis(16);
+
+/// what the system may give at once
+const LARGEST: usize = 1 << 16;
 
 /// What works on a connection under its lock.
 pub trait App: Send + Sized + 'static {
@@ -34,8 +38,42 @@ pub struct Inner<A> {
     pub wakes: Wakes,
     /// a thread is sending: it will see whatever changes
     sending: bool,
+    batch: Batch,
     /// when the clock looks after it
     timer: Option<Instant>,
+}
+
+/// Datagrams for one call of the system: all of one size, but the last one, which may be shorter.
+#[derive(Default)]
+struct Batch {
+    data: Vec<u8>,
+    size: usize,
+    to: Option<SocketAddr>,
+    /// one that did not fit to the others
+    next: Vec<u8>,
+    next_to: Option<SocketAddr>,
+}
+
+impl Batch {
+    /// Takes what is to be sent now; false: nothing.
+    fn fill(&mut self, c: &mut Conn, now: Instant) -> bool {
+        self.data.clear();
+        self.to = None;
+        while let Some(to) = self.next_to.take().or_else(|| c.transmit(now, &mut self.next)) {
+            let n = self.next.len();
+            if self.to.is_none() {
+                (self.to, self.size) = (Some(to), n);
+            } else if self.to != Some(to) || n > self.size || self.data.len() + n > MOST {
+                self.next_to = Some(to);
+                break;
+            }
+            self.data.extend_from_slice(&self.next);
+            if n < self.size || self.data.len() == self.size * MANY {
+                break;
+            }
+        }
+        self.to.is_some()
+    }
 }
 
 /// The threads that wait for something: for a stream by its id, for all else by what the application takes for it.
@@ -55,7 +93,7 @@ impl Wakes {
 }
 
 struct Hub<A: App> {
-    udp: UdpSocket,
+    udp: Udp,
     endpoint: Mutex<Endpoint>,
     links: Mutex<HashMap<u64, Arc<Link<A>>>>,
     timers: Mutex<BinaryHeap<Reverse<(Instant, u64)>>>,
@@ -132,7 +170,7 @@ impl<A: App> Link<A> {
 
     /// Tells what has happened, sends what is to be sent, sets the timer. Whether the lock was given away in between.
     fn pump<'a>(self: &'a Arc<Self>, mut g: MutexGuard<'a, Inner<A>>) -> (MutexGuard<'a, Inner<A>>, bool) {
-        let (mut away, mut out) = (false, Vec::new());
+        let mut away = false;
         let Some(hub) = self.hub.upgrade() else { return (g, away) };
         loop {
             while let Some(e) = g.conn.event() {
@@ -147,14 +185,22 @@ impl<A: App> Link<A> {
             if g.sending {
                 return (g, away);
             }
-            let now = Instant::now();
-            let Some(to) = g.conn.transmit(now, &mut out) else { break };
-            g.sending = true;
+            let i = &mut *g;
+            if !i.batch.fill(&mut i.conn, Instant::now()) {
+                if i.conn.window.flight == 0 {
+                    // (one that rests keeps no memory for it)
+                    i.batch = Batch::default();
+                }
+                break;
+            }
+            let b = std::mem::take(&mut i.batch);
+            i.sending = true;
             drop(g);
-            // (what can not be sent counts as lost on the way)
-            let _ = hub.udp.send_to(&out, to);
+            if let Some(to) = b.to {
+                hub.udp.send(&b.data, b.size, to);
+            }
             g = lock(&self.state);
-            (g.sending, away) = (false, true);
+            (g.batch, g.sending, away) = (b, false, true);
         }
         if g.conn.is_over() {
             hub.remove(self.key);
@@ -186,27 +232,38 @@ impl<A: App> Hub<A> {
     }
 
     fn add(self: &Arc<Self>, key: u64, conn: Conn) -> Arc<Link<A>> {
-        let inner = Inner { conn, app: (self.make)(), wakes: Wakes::default(), sending: false, timer: None };
+        let inner = Inner { conn, app: (self.make)(), wakes: Wakes::default(), sending: false, batch: Batch::default(), timer: None };
         let link = Arc::new(Link { key, hub: Arc::downgrade(self), state: Mutex::new(inner) });
         lock(&self.links).insert(key, link.clone());
         link
     }
 
-    fn take(self: &Arc<Self>, from: SocketAddr, d: &mut [u8]) {
-        let now = Instant::now();
+    /// The connection a datagram is for.
+    fn find(self: &Arc<Self>, now: Instant, from: SocketAddr, d: &[u8]) -> Option<Arc<Link<A>>> {
         let route = lock(&self.endpoint).route(now, from, d);
-        let link = match route {
+        match route {
             Route::To(key) => self.link(key),
             Route::New(key, conn) => Some(self.add(key, *conn)),
             Route::Answer(a) => {
-                let _ = self.udp.send_to(&a, from);
+                self.udp.send(&a, a.len(), from);
                 None
             }
             Route::Nothing => None,
-        };
-        if let Some(link) = link {
+        }
+    }
+
+    /// Datagrams that came together: those in a row for one connection are taken under one lock and answered once.
+    fn take<'a>(self: &Arc<Self>, all: impl Iterator<Item = (SocketAddr, &'a mut [u8])>) {
+        let (now, mut all) = (Instant::now(), all.peekable());
+        while let Some((from, d)) = all.next() {
+            let Some(link) = self.find(now, from, d) else { continue };
+            // (what begins like this one goes the same way)
+            let head: Option<[u8; 1 + CID]> = d.first_chunk().copied().filter(|h| h[0] & LONG == 0);
             let mut g = link.lock();
             g.conn.receive(now, from, d);
+            while let Some((from, d)) = all.next_if(|(_, d)| head.is_some_and(|h| d.first().is_some_and(|b| b & LONG == 0) && d.get(1..=CID) == Some(&h[1..]))) {
+                g.conn.receive(now, from, d);
+            }
             if g.conn.has_news() {
                 lock(&self.endpoint).track(link.key, &mut g.conn);
             }
@@ -214,14 +271,27 @@ impl<A: App> Hub<A> {
     }
 
     fn receive(self: Arc<Self>) {
-        let mut buf = vec![0; 1 << 16];
+        let (mut buf, mut parts) = (vec![0; 4 * LARGEST], Vec::new());
         while !self.shut.load(Ordering::Acquire) {
-            match self.udp.recv_from(&mut buf) {
-                Ok((n, from)) => self.take(from, &mut buf[..n]),
-                // others are about datagrams that went somewhere, which is known by silence
-                Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::NotConnected | ErrorKind::PermissionDenied) => return,
-                Err(_) => {}
+            parts.clear();
+            let mut used = 0;
+            while parts.is_empty() || parts.len() < MANY && buf.len() - used >= LARGEST && self.udp.more() {
+                match self.udp.receive(&mut buf[used..]) {
+                    Ok((n, size, from)) => {
+                        parts.push((n, size, from));
+                        used += n;
+                    }
+                    // others are about datagrams that went somewhere, which is known by silence
+                    Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::NotConnected | ErrorKind::PermissionDenied) => return,
+                    Err(_) => break,
+                }
             }
+            let mut rest = &mut buf[..used];
+            self.take(parts.drain(..).flat_map(|(n, size, from)| {
+                let (d, r) = std::mem::take(&mut rest).split_at_mut(n);
+                rest = r;
+                d.chunks_mut(size.max(1)).map(move |d| (from, d))
+            }));
         }
     }
 
@@ -260,7 +330,8 @@ impl<A: App> Socket<A> {
         udp.set_nonblocking(false)?;
         // (only so that a socket which nobody can wake is let go some time)
         udp.set_read_timeout(Some(Duration::from_secs(5)))?;
-        if !prepare(&udp) {
+        let udp = Udp::new(udp);
+        if !udp.whole {
             lim.mtu = crate::packet::LEAST;
         }
         let hub = Arc::new(Hub {
@@ -280,7 +351,7 @@ impl<A: App> Socket<A> {
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
-        self.hub.udp.local_addr()
+        self.hub.udp.socket.local_addr()
     }
 
     /// Begins a connection; [`Event::Connected`] or [`Event::Ended`] will tell. `token`: see [`Conn::connect`].
@@ -324,7 +395,7 @@ impl<A: App> Drop for Socket<A> {
                 _ => {}
             }
             // wakes the thread that receives
-            let _ = self.hub.udp.send_to(&[], a);
+            let _ = self.hub.udp.socket.send_to(&[], a);
         }
         for t in self.threads.drain(..) {
             if t.thread().id() != std::thread::current().id() {

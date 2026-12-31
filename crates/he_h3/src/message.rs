@@ -1,5 +1,5 @@
 //! Field sections as requests and answers (RFC 9114, 4; RFC 9220; RFC 9218, 4): the rules are those of HTTP/2.
-use he_h2::{Ask, Priority};
+use he_h2::{Ask, Fields, Priority};
 use std::collections::btree_map::Entry;
 
 /// A character of a token, without capitals.
@@ -85,6 +85,40 @@ fn same_host(a: &str, b: &str, scheme: Option<&str>) -> bool {
     let port = if scheme == Some("https") { ":443" } else { ":80" };
     let bare = |x: &str| x.strip_suffix(port).unwrap_or(x).to_ascii_lowercase();
     bare(a) == bare(b)
+}
+
+/// Status and fields of the field section of an answer, and the length its body must have; `bare`: to a HEAD. None: malformed.
+pub fn answer(fields: &[(Vec<u8>, Vec<u8>)], bare: bool) -> Option<(u16, Fields, Option<u64>)> {
+    let ((name, status), rest) = fields.split_first()?;
+    if name != b":status" || status.len() != 3 || !status.iter().all(u8::is_ascii_digit) || !is_trailer(rest) {
+        return None;
+    }
+    let status = status.iter().fold(0, |n, c| 10 * n + (c - b'0') as u16);
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let headers: Fields = rest.iter().map(|(n, v)| (text(n), text(v))).collect();
+    let length = length(headers.iter().map(|h| (&*h.0, &*h.1)))?;
+    let left = if bare || matches!(status, 204 | 304) { Some(0) } else { length };
+    (100..1000).contains(&status).then_some((status, headers, left))
+}
+
+/// The content-length, if there is one; None: malformed.
+pub fn length<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>) -> Option<Option<u64>> {
+    let mut all = headers.filter(|h| h.0 == "content-length").map(|h| h.1);
+    let Some(n) = all.next() else { return Some(None) };
+    (n.bytes().all(|c| c.is_ascii_digit()) && all.all(|x| x == n)).then(|| n.parse().ok()).flatten().map(Some)
+}
+
+/// Whether a request may be sent.
+pub fn is_request(method: &str, path: &str, authority: &str, headers: &[(&str, &str)]) -> bool {
+    let visible = |s: &str| s.bytes().all(|c| c > 32 && c != 127);
+    !method.is_empty()
+        && method.bytes().all(|b| is_token(b.to_ascii_lowercase()))
+        && (path.starts_with('/') || method == "OPTIONS" && path == "*")
+        && !authority.is_empty()
+        && !authority.contains('@')
+        && visible(path)
+        && visible(authority)
+        && headers.iter().all(|(n, v)| is_field(n.as_bytes(), v.as_bytes()))
 }
 
 /// A trailer section holds no pseudo-header fields.
