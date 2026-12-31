@@ -139,6 +139,12 @@ extern "system" {
     pub fn RtlSetProcessPlaceholderCompatibilityMode(mode: i8) -> i8;
 }
 
+#[link(name = "advapi32", kind = "raw-dylib")]
+extern "system" {
+    pub fn GetKernelObjectSecurity(h: Handle, what: u32, sd: *mut u8, len: u32, need: *mut u32) -> i32;
+    pub fn SetKernelObjectSecurity(h: Handle, what: u32, sd: *const u8) -> i32;
+}
+
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
     pub fn FindFirstFileExW(what: *const u16, level: u32, found: *mut Found, op: u32, filter: *const c_void, flags: u32) -> Handle;

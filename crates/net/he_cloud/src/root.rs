@@ -309,6 +309,50 @@ pub fn ask_again(p: &Path) -> io::Result<()> {
     check(unsafe { CfUpdatePlaceholder(f.as_raw_handle() as Handle, std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), 0, 8, std::ptr::null_mut(), std::ptr::null_mut()) })
 }
 
+/// Everyone is denied to create files (2) and directories (4), in this directory alone.
+const CLOSED: [u8; 20] = [1, 0, 20, 0, 6, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+
+/// Whether something can be created in this directory. What a [`Source`] lists appears all the same.
+pub fn close(p: &Path, closed: bool) -> io::Result<()> {
+    const DACL: u32 = 4;
+    let f = OpenOptions::new().access_mode(0x6_0080).custom_flags(BACKUP | REPARSE).open(p)?;
+    let h = f.as_raw_handle() as Handle;
+    let (mut old, mut need) = (vec![0u8; 1024], 0);
+    // SAFETY: an open handle, and room of the length that is said
+    while unsafe { GetKernelObjectSecurity(h, DACL, old.as_mut_ptr(), old.len() as u32, &mut need) } == 0 {
+        if need as usize <= old.len() {
+            return Err(io::Error::last_os_error());
+        }
+        old.resize(need as usize, 0);
+    }
+    // the list: 8 bytes of head (length at 2, count at 4), then the entries, those that deny first
+    let two = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
+    let from = u32::from_le_bytes([old[16], old[17], old[18], old[19]]) as usize;
+    if from == 0 {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    let list = &old[from..from + two(&old, from + 2) as usize];
+    let (count, rest) = (two(list, 4), &list[8..]);
+    let (count, list) = match (rest.strip_prefix(&CLOSED[..]), closed) {
+        (Some(_), true) | (None, false) => return Ok(()),
+        (Some(r), false) => (count - 1, r.to_vec()),
+        (None, true) => (count + 1, [&CLOSED[..], rest].concat()),
+    };
+    // it is in one piece, has a list, and as before what comes from above
+    let control = 0x8004 | if two(&old, 2) & 0x400 != 0 { 0x500 } else { 0 } | two(&old, 2) & 0x1000;
+    let mut new = vec![1, 0];
+    new.extend(control.to_le_bytes());
+    new.extend([0; 12]);
+    new.extend(20u32.to_le_bytes());
+    new.extend([old[from], 0]);
+    new.extend((list.len() as u16 + 8).to_le_bytes());
+    new.extend(count.to_le_bytes());
+    new.extend([0; 2]);
+    new.extend(list);
+    // SAFETY: an open handle, and a complete description in one piece
+    if unsafe { SetKernelObjectSecurity(h, DACL, new.as_ptr()) } == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
 /// To change what the system knows about it (WRITE_DAC), whoever else has it open.
 fn directory(p: &Path) -> io::Result<File> {
     OpenOptions::new().access_mode(0x4_0080).custom_flags(BACKUP | REPARSE).open(p)
