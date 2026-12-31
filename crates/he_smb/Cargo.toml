@@ -1,0 +1,12 @@
+[package]
+name = "he_smb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "An SMB 2.1 server for one user of this computer, without third-party code: whatever can list, read and write files becomes a drive that Windows, Linux and macOS mount with what they have"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_hash = { path = "../he_hash" }

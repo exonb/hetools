@@ -332,6 +332,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "he_smb"
+version = "0.1.0"
+dependencies = [
+ "he_hash",
+]
+
+[[package]]
 name = "he_sra"
 version = "0.1.0"
 dependencies = [
