@@ -13,16 +13,31 @@
 //! - chunks: [`chunks`] / [`chunks_with`] hand out a BGZF file (BAM, bgzip) or a gzip file of he_zip in order, as runs of whole
 //!   members inflated in parallel, for callers that parse the bytes themselves (BAM records).
 //!
+//! - other formats, each a module with `compress`, `compress_with`, `decompress`, `decompress_max` (for untrusted input) and
+//!   `decompress_to` (into a buffer used again) for buffers in memory: [`lz4`], [`zstd`], [`xz`], [`bzip2`],
+//!   [`lzma`] (with the bare LZMA and LZMA2 streams for containers).
+//!
 //! Gzip output is standard (any gunzip reads it): members of 4 MiB raw bytes, compressed in parallel, each stating its size in its
 //! header (FEXTRA subfield `HZ`), so he_zip reads its own files in parallel too. Large buffers are split the same way. The bytes
 //! never depend on the number of threads. All parallel work runs on the process's pool (`he_par`; inline on wasm).
 
 mod backend;
+pub mod bzip2;
 mod chunks;
+mod copy;
+mod huffman;
+pub mod lz4;
+pub mod lzma;
 mod mem;
 mod member;
 mod read;
+#[cfg(test)]
+mod samples;
+mod tree;
 mod write;
+mod xxh;
+pub mod xz;
+pub mod zstd;
 
 pub use chunks::{chunks, chunks_to, chunks_with, Chunk, Chunks};
 pub use mem::{bgzf, bgzf_block, crc32, deflate, deflate_with, gunzip, gzip, gzip_with, inflate, inflate_at, unzlib, zlib, zlib_with, BGZF_BLOCK, BGZF_END};
