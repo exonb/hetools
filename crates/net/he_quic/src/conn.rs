@@ -346,7 +346,7 @@ impl Conn {
     pub(crate) fn end(&mut self, now: Instant, state: State, why: End) {
         if self.state == State::Open {
             self.until = Some(now + 3 * self.probe_timeout());
-            self.streams.clear();
+            self.streams.end(state == State::Closing);
             self.datagrams_in.clear();
             self.datagrams_out.clear();
             self.early.clear();

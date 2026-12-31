@@ -166,10 +166,14 @@ impl Streams {
         (self.may, self.first, self.credit) = (p.streams, p.stream, p.data);
     }
 
-    /// Everything goes away.
-    pub fn clear(&mut self) {
-        self.all.clear();
+    /// The connection is over. What had come to its end stays to be read, unless this side has closed (`ours`): the other one
+    /// may well close as soon as it knows that everything arrived, which is before anybody here has read it.
+    pub fn end(&mut self, ours: bool) {
         self.due.clear();
+        self.all.retain(|_, s| {
+            s.send = None;
+            !ours && !s.released && s.recv.as_ref().is_some_and(|r| r.size == Some(r.data.reach()) && r.reset.is_none() && r.stop == Duty::No)
+        });
     }
 
     fn is_ours(&self, id: u64) -> bool {
