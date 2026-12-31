@@ -859,6 +859,31 @@ mod mac {
     }
 }
 
+/// Ask Windows for full speed (HighQoS). It takes a process without a window in front for background work and, on a CPU with
+/// performance and efficient cores, may keep all its threads on the efficient ones, even on mains power with the others idle.
+/// The priority of the process stays as it is. Windows that does not know the setting refuses it: nothing changes.
+pub(crate) fn full_speed() {
+    #[cfg(windows)]
+    {
+        const POWER_THROTTLING: i32 = 4;
+        const EXECUTION_SPEED: u32 = 1;
+        #[repr(C)]
+        struct Throttling {
+            version: u32,
+            control: u32,
+            state: u32,
+        }
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn SetProcessInformation(process: isize, class: i32, info: *const Throttling, size: u32) -> i32;
+        }
+        // execution speed is set by us (control), its throttling off (state)
+        let t = Throttling { version: 1, control: EXECUTION_SPEED, state: 0 };
+        // SAFETY: plain FFI calls; the struct is initialised, given with its size and only read.
+        unsafe { SetProcessInformation(GetCurrentProcess(), POWER_THROTTLING, &t, std::mem::size_of::<Throttling>() as u32) };
+    }
+}
+
 /// Memory the system can still hand out (physical, and the container limit on Linux).
 pub fn available_mem() -> Option<u64> {
     #[cfg(windows)]

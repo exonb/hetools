@@ -35,6 +35,12 @@ use std::sync::OnceLock;
 
 static GLOBAL: OnceLock<Pool> = OnceLock::new();
 
+/// The process's pool starts: the process computes, whatever window it has.
+fn start(width: usize, mem: Option<u64>) -> Pool {
+    pool::full_speed();
+    Pool::new(width, mem)
+}
+
 /// threads of the process's pool when `init` was not called: one per core (none on wasm)
 pub fn default_width() -> usize {
     if cfg!(target_arch = "wasm32") {
@@ -50,14 +56,14 @@ pub fn init(width: Option<usize>, mem: Option<u64>) -> bool {
     let mut made = false;
     GLOBAL.get_or_init(|| {
         made = true;
-        Pool::new(width.unwrap_or_else(default_width), mem)
+        start(width.unwrap_or_else(default_width), mem)
     });
     made
 }
 
 /// The process's pool.
 pub fn global() -> &'static Pool {
-    GLOBAL.get_or_init(|| Pool::new(default_width(), None))
+    GLOBAL.get_or_init(|| start(default_width(), None))
 }
 
 /// The process's pool's threads (at least 1: the share of work to plan for).
