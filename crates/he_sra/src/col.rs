@@ -17,6 +17,7 @@ pub(crate) struct Loc {
 pub(crate) enum Enc {
     Raw,
     Zip,
+    Izip,
 }
 
 pub(crate) struct Column {
@@ -94,9 +95,11 @@ impl Column {
         let expr = meta::find(&md, "schema").and_then(|n| n.attr("expr")).map(|e| String::from_utf8_lossy(e).into_owned()).unwrap_or_default();
         let enc = if expr.is_empty() {
             Enc::Raw
-        } else if expr.contains("izip_encoding") || expr.contains("delta") {
+        } else if expr.contains("delta") {
             bail!("{dir}: encoding {expr} (not supported yet)")
-        } else if expr.contains("zip_encoding") {
+        } else if expr.contains("izip_encoding") {
+            Enc::Izip
+        } else if expr.contains("zip_encoding") || expr.contains("bool_encoding") {
             Enc::Zip
         } else {
             bail!("{dir}: encoding {expr} (not supported)")
@@ -151,6 +154,10 @@ impl Column {
             })
             .collect::<Result<_>>()?;
         Ok(Column { blobs, enc })
+    }
+    /// the row after the last
+    pub(crate) fn end(&self) -> i64 {
+        self.blobs.last().map_or(1, |b| b.start + b.span as i64)
     }
     /// index of the blob holding row `id`
     pub(crate) fn find(&self, id: i64) -> Option<usize> {

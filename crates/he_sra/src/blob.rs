@@ -48,6 +48,8 @@ struct Frame {
     flags: u8,
     version: u8,
     osize: i64,
+    ops: Vec<u8>,
+    args: Vec<i64>,
 }
 
 fn frames(b: &[u8]) -> Result<Vec<Frame>> {
@@ -63,11 +65,11 @@ fn frames(b: &[u8]) -> Result<Vec<Frame>> {
         let _fmt = svlen(b, &mut p)?;
         let osize = svlen(b, &mut p)?;
         let (nop, narg) = (svlen(b, &mut p)?, svlen(b, &mut p)?);
+        ensure!(nop >= 0 && p + nop as usize <= b.len(), "blob header truncated");
+        let ops = b[p..p + nop as usize].to_vec();
         p += nop as usize;
-        for _ in 0..narg {
-            svlen(b, &mut p)?;
-        }
-        v.push(Frame { flags, version, osize });
+        let args = (0..narg).map(|_| svlen(b, &mut p)).collect::<Result<_>>()?;
+        v.push(Frame { flags, version, osize, ops, args });
     }
     Ok(v)
 }
@@ -118,6 +120,52 @@ fn page_map(m: &[u8], rows: usize) -> Result<Vec<(u32, u32)>> {
     Ok(out)
 }
 
+/// Integers of `w` bytes from byte planes, each a raw deflate stream, over one or two series (FORMAT.md 5.2, versions 1-3)
+fn iunzip(f: &Frame, z: &[u8], w: usize) -> Result<Vec<u8>> {
+    ensure!((1..=3).contains(&f.version), "izip version {} (not supported)", f.version);
+    ensure!(f.ops.len() == 1 && matches!(f.args.len(), 2 | 4), "izip header: version {}, {} ops, {} args", f.version, f.ops.len(), f.args.len());
+    let n = f.osize as usize / w;
+    let (mut y, mut p) = (vec![0u64; n], 0);
+    for k in (0..w).filter(|k| f.ops[0] >> k & 1 != 0) {
+        let (s, used) = he_zip::inflate_at(&z[p..])?;
+        ensure!(s.len() == n, "izip plane {k}: {} of {n} values", s.len());
+        p += used;
+        y.iter_mut().zip(&s).for_each(|(y, &b)| *y |= (b as u64) << (8 * k));
+    }
+    const POS: i64 = 0x7fff_ffff_ffff_fff0;
+    const NEG: i64 = POS + 1;
+    const BOTH: i64 = POS + 2;
+    // a difference with its sign in bit 0
+    let both = |v: u64| if v & 1 == 0 { v >> 1 } else { (v >> 1).wrapping_neg() };
+    let step = |slope: i64, v: u64| match slope {
+        POS => Ok(v),
+        NEG => Ok(v.wrapping_neg()),
+        BOTH => Ok(both(v)),
+        s => bail!("izip: slope {s} of two series"),
+    };
+    let (min, slope) = (f.args[0] as u64, f.args[1]);
+    if f.args.len() == 4 {
+        // each series starts from its min (0 is a value like any other: PRIMARY_ALIGNMENT_ID of an unaligned read)
+        let mut last = [min, f.args[2] as u64];
+        for y in &mut y {
+            let s = (*y & 1) as usize;
+            last[s] = last[s].wrapping_add(step(f.args[1 + 2 * s], *y >> 1)?);
+            *y = last[s];
+        }
+    } else if matches!(slope, POS | NEG | BOTH) {
+        let mut last = min;
+        for (i, y) in y.iter_mut().enumerate() {
+            if i > 0 {
+                last = last.wrapping_add(step(slope, *y)?);
+            }
+            *y = last;
+        }
+    } else {
+        y.iter_mut().enumerate().for_each(|(i, y)| *y = y.wrapping_add(min).wrapping_add((slope as u64).wrapping_mul(i as u64)));
+    }
+    Ok(y.iter().flat_map(|y| y.to_le_bytes().into_iter().take(w)).collect())
+}
+
 /// Decode a blob of `rows` rows whose elements are `bits` wide.
 pub(crate) fn decode(raw: &[u8], rows: usize, bits: usize, enc: Enc) -> Result<Blob> {
     ensure!(!raw.is_empty(), "empty blob");
@@ -152,6 +200,11 @@ pub(crate) fn decode(raw: &[u8], rows: usize, bits: usize, enc: Enc) -> Result<B
             Some(f) => bail!("unzip version {}", f.version),
             None => bail!("zip-encoded blob without header"),
         },
+        Enc::Izip => match fr.first() {
+            Some(f) if f.flags & 1 != 0 => data.to_vec(),
+            Some(f) => iunzip(f, data, bits / 8)?,
+            None => bail!("izip-encoded blob without header"),
+        },
     };
     // element count: a stored blob's adjust drops unused bits of its last byte; a decoded one is whole bytes
     let nbits = data.len() * 8 - if enc == Enc::Raw { adjust } else { 0 };
@@ -166,4 +219,26 @@ pub(crate) fn decode(raw: &[u8], rows: usize, bits: usize, enc: Enc) -> Result<B
         ensure!(o as u64 + l as u64 <= elems, "blob rows past its {elems} elements");
     }
     Ok(Blob { data, rows: rows_v })
+}
+
+impl Blob {
+    /// 2-bit element `i`
+    pub(crate) fn two(&self, i: usize) -> u8 {
+        (self.data[i >> 2] >> (6 - 2 * (i & 3))) & 3
+    }
+    /// 1-bit element `i`
+    pub(crate) fn bit(&self, i: usize) -> bool {
+        self.data[i >> 3] >> (7 - (i & 7)) & 1 != 0
+    }
+    /// element `i` of a column of integers `w` bytes wide
+    pub(crate) fn int(&self, i: usize, w: usize) -> i64 {
+        int(&self.data[i * w..(i + 1) * w])
+    }
+}
+
+/// a little-endian integer of 1 to 8 bytes: signed, but a byte (READ_TYPE) is taken as it is
+pub(crate) fn int(b: &[u8]) -> i64 {
+    let mut x = [if b.len() > 1 && b[b.len() - 1] & 0x80 != 0 { 0xff } else { 0 }; 8];
+    x[..b.len()].copy_from_slice(b);
+    i64::from_le_bytes(x)
 }

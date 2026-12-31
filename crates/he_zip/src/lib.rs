@@ -25,7 +25,7 @@ mod read;
 mod write;
 
 pub use chunks::{chunks, chunks_to, chunks_with, Chunk, Chunks};
-pub use mem::{bgzf, bgzf_block, crc32, deflate, deflate_with, gunzip, gzip, gzip_with, inflate, unzlib, zlib, zlib_with, BGZF_BLOCK, BGZF_END};
+pub use mem::{bgzf, bgzf_block, crc32, deflate, deflate_with, gunzip, gzip, gzip_with, inflate, inflate_at, unzlib, zlib, zlib_with, BGZF_BLOCK, BGZF_END};
 pub use read::{open, reader, whole, Reader, Whole};
 pub use write::{create, create_with, writer, writer_with, Writer};
 

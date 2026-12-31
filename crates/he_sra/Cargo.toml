@@ -3,7 +3,7 @@ name = "he_sra"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Reads of a local unaligned SRA run (.sra) without NCBI's library: KAR archive, VDB columns and blobs decoded in pure Rust, spots split into mates as fasterq-dump --split-files"
+description = "Reads of a local SRA run (.sra, unaligned or aligned) without NCBI's library: KAR archive, VDB columns and blobs decoded in pure Rust, spots split into mates as fasterq-dump --split-files"
 
 [lints]
 workspace = true

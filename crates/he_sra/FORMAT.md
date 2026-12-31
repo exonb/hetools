@@ -1,8 +1,8 @@
-# Unaligned SRA run (.sra) — on-disk format for a pure-Rust reader
+# SRA run (.sra) — on-disk format for a pure-Rust reader
 
 Scope: read a local `.sra` (KAR archive of a KDB database or table, as served by NCBI S3) and produce per
 spot READ / QUALITY / READ_LEN / READ_START / READ_TYPE (+ optional NAME), split into mates like
-`fasterq-dump --split-files`. Aligned runs (cSRA) are refused (§2.4).
+`fasterq-dump --split-files`. Aligned runs (cSRA) add §8.
 
 Citations are `file:line` in NCBI's ncbi-vdb sources (github.com/ncbi/ncbi-vdb, public domain).
 
@@ -135,9 +135,9 @@ Every row in the range has this same value. Element widths: `INSDC:coord:len` U3
 A physical column takes precedence only outside the static range (`phys-cmn.c:603-620`); in practice a
 column is either static or physical.
 
-### 2.4 Refusing aligned runs (cSRA)
+### 2.4 Recognizing aligned runs (cSRA, read as in §8)
 
-Refuse if any of: db `md/cur` `schema@name` starts with `NCBI:align:db:` (`interfaces/align/align.vschema:1311-1355`);
+Any of: db `md/cur` `schema@name` starts with `NCBI:align:db:` (`interfaces/align/align.vschema:1311-1355`);
 the database has `tbl/PRIMARY_ALIGNMENT` or `tbl/REFERENCE`; the SEQUENCE table has a physical `CMP_READ`
 (`interfaces/align/seq.vschema:110`) or `PRIMARY_ALIGNMENT_ID` column instead of `READ`.
 
@@ -345,7 +345,7 @@ input = blob data bytes, output size = header `osize` bytes; the page map passes
 
 ### 5.1 unzip — `libs/vxf/unzip.c:100-210`, writer `libs/vxf/zip.c:133-175`
 
-- header flags & 1: output = input (see §4.3).
+- header flags & 1: output = input (see §4.3; izip blobs too, then without ops and args).
 - header version 1: output = raw inflate (window bits -15, no zlib header) of the whole data area;
   output length = `osize`.
 - version 2: `args[0]` = `trailing` = valid bits in the last byte of the original; inflate, then if
@@ -373,8 +373,8 @@ present); `args = [min0, slope0]` or `[min0, slope0, min1, slope1]` (two series)
 3. Two series (`irzip.impl.h:416-444`): bit0 of each raw value selects the series (0 main, 1 secondary),
    `v = (unsigned)Y[i] >> 1`; each series keeps its own "last" and applies its own DELTA_POS/NEG
    (`last ± v`) or BOTH (`last + (v>>1)` if `v&1==0` else `last - (v>>1)`); the first element of a series
-   starts from its `min` before applying v (main: at i==0; secondary: while `last[1]==0` — replicate
-   this quirk exactly).
+   starts from its `min` before applying v. (NCBI keeps the index, not the value, of the last element: a value 0 does not
+   restart the series.)
 
 SRR30424934 X blob 0: version 2, planes = 0b11, min 7148, slope DELTA_BOTH.
 
@@ -519,7 +519,7 @@ each column by row id. Blobs are independent: parallelize by row ranges.
 | NAME | only if real read names are wanted | §5.7 incl. skey trie |
 | byte swap | big-endian archives | §1.1, §3.1, §4 |
 
-Out of scope: cSRA / aligned (refuse, §2.4), 454 / Ion Torrent flow signals, ABI SOLiD color space,
+Out of scope: 454 / Ion Torrent flow signals, ABI SOLiD color space,
 PacBio / nanopore signal tables, qual4 4-channel quality, pre-2009 `NCBI:SRA:...v0` legacy formats
 (`libs/sraxf/v0-decompress.c`). Unknown `expr` -> refuse with the expression in the error.
 
@@ -528,7 +528,34 @@ PacBio / nanopore signal tables, qual4 4-channel quality, pre-2009 `NCBI:SRA:...
 - fasterq-dump's own rules (orphan handling, defline default when NAME exists) come from a libncbi-vdb reader and
   general knowledge, not from sra-tools source.
 - CRC32 orientation verified only against the C code, not against a checksummed column.
-- v1 blob header, page-map versions 0/2, idx2 types Random/Uniform, iunzip two-series and v0, chunked
+- v1 blob header, page-map versions 0/2, idx2 types Random/Uniform, iunzip v0, chunked
   TOC entries, byte-swapped archives: specified from source, not seen in SRR30424934.
 - The exact physical layout of SRA Lite and of older Illumina loads (static vs physical descriptors,
   `.QUALITY` vs `.ORIGINAL_QUALITY`) should be confirmed on one sample file each.
+
+---------------------------------------------------------------------------------------------------
+
+## 8. Aligned runs (cSRA)
+
+Seen in SRR36627304 (mouse, 40,473,783 pairs, 77.7 M alignments). Three ranges (spots 1..200,000, 20,000,001..20,200,000 and the last
+73,783) are byte-identical in bases and qualities to the FASTQ of libncbi-vdb.
+
+**SEQUENCE**: `CMP_READ` / `CMP_ALTREAD` instead of `READ` / `ALTREAD` hold only the bases of the unaligned reads of a spot, one read after
+the other. `PRIMARY_ALIGNMENT_ID` (I64 per read): row in PRIMARY_ALIGNMENT, 0 = not aligned. `READ_LEN`, `READ_TYPE` are columns.
+Qualities are whole and in the read's own direction.
+
+**PRIMARY_ALIGNMENT**, bases in the direction of the reference:
+
+| column | meaning |
+|---|---|
+| GLOBAL_REF_START (U64) | `(REFERENCE row - 1) * MAX_SEQ_LEN + offset` of the first base |
+| HAS_REF_OFFSET (bit per base), REF_OFFSET (I32 per set bit) | before this base the reference position moves by the offset: > 0 deletion / intron, < 0 insertion or left soft clip |
+| HAS_MISMATCH (bit per base), MISMATCH (4na per set bit) | the base is this one, not the reference's |
+
+`bool_encoding` = zip over bits, first element in the high bit. Restore: walk the bases, the position moves by one per base; take the
+reference's base or the mismatch; when the read's READ_TYPE has REVERSE (4), reverse and complement.
+
+**REFERENCE**: rows of MAX_SEQ_LEN (5000) bases, sequence after sequence (`SEQ_ID`). A row's position is its number within the
+sequence x 5000: `SEQ_START` (1-based) is 0 on rows without a base (the N at a chromosome's start). The bases are in `CMP_READ`
+when the sequence was submitted with the run, else in a file named by the accession (`NC_000067.6`): a KAR of a bare table with rows
+of 5000 bases in `READ` / `ALTREAD` (N). `prefetch` puts these files beside the `.sra`.

@@ -97,6 +97,12 @@ pub fn deflate_with(raw: &[u8], l: Level) -> Vec<u8> {
 pub fn inflate(z: &[u8]) -> io::Result<Vec<u8>> {
     decode(raw_stream(z), z.len() * 4)
 }
+/// The raw deflate stream at the start of `z`, and the bytes it takes there (streams stored one after the other).
+pub fn inflate_at(z: &[u8]) -> io::Result<(Vec<u8>, usize)> {
+    let mut r = z;
+    let v = decode(raw_stream(&mut r), z.len() * 2)?;
+    Ok((v, z.len() - r.len()))
+}
 
 /// CRC-32 (gzip's)
 pub fn crc32(b: &[u8]) -> u32 {

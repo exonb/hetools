@@ -89,6 +89,12 @@ impl Kar {
     pub(crate) fn file(&self, path: &str) -> Option<(u64, u64)> {
         self.files.get(path).copied()
     }
+    /// directories that hold a file of this name, sorted
+    pub(crate) fn dirs_with(&self, name: &str) -> Vec<String> {
+        let mut v: Vec<String> = self.files.keys().filter_map(|k| k.strip_suffix(name)?.strip_suffix('/').map(String::from)).collect();
+        v.sort();
+        v
+    }
     pub(crate) fn has_prefix(&self, pre: &str) -> bool {
         self.files.keys().any(|k| k.starts_with(pre))
     }
