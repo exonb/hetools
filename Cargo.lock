@@ -352,6 +352,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "he_sstp"
+version = "0.1.0"
+dependencies = [
+ "he_crypt",
+ "he_hash",
+ "he_tls",
+]
+
+[[package]]
 name = "he_stats"
 version = "0.1.0"
 dependencies = [

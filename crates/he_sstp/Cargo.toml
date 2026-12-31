@@ -1,0 +1,14 @@
+[package]
+name = "he_sstp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A VPN server for the client that Windows has built in (SSTP): the network card of a program without a driver"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_tls = { path = "../he_tls" }
+he_hash = { path = "../he_hash" }
+he_crypt = { path = "../he_crypt" }
