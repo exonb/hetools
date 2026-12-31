@@ -6,6 +6,8 @@
 //! [`ShardInterner`] (feature `par`): dense ids for keys interned in parallel batches.
 pub mod fp;
 pub use fp::Fp;
+pub mod base64;
+pub use base64::{b64, unb64};
 pub mod md5;
 pub mod pool;
 pub use md5::{md5_hex, Md5};

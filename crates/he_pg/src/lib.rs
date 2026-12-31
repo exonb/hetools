@@ -13,6 +13,7 @@ pub mod types;
 
 pub use types::{ColIndex, Column, Error, FromSql, Result, Row, ToSql};
 
+use he_hash::{b64, unb64};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -746,29 +747,6 @@ impl Scram {
             _ => Err(Error::Protocol("SCRAM: the server's signature does not match (wrong server?)".into())),
         }
     }
-}
-
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn b64(d: &[u8]) -> String {
-    let mut o = String::new();
-    for c in d.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for i in 0..4 {
-            o.push(if i <= c.len() { B64[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
-        }
-    }
-    o
-}
-
-fn unb64(s: &str) -> Option<Vec<u8>> {
-    let v: Vec<u32> = s.bytes().filter(|&c| c != b'=').map(|c| B64.iter().position(|&x| x == c).map(|p| p as u32)).collect::<Option<_>>()?;
-    let mut o = vec![];
-    for c in v.chunks(4) {
-        let n = c.iter().enumerate().fold(0u32, |a, (i, &x)| a | x << (18 - 6 * i));
-        o.extend_from_slice(&n.to_be_bytes()[1..c.len()]);
-    }
-    Some(o)
 }
 
 #[cfg(test)]
