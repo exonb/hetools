@@ -12,7 +12,7 @@ The base libraries of `hesjc` (no command line). Developed in collaboration with
 | crate | what |
 |---|---|
 | `he_hash` | fast fixed hash maps and sets (no random seed: the same order on every build and platform, wasm included) |
-| `he_crypt` | the few primitives of an encrypted connection: X25519, ECDSA P-256, ChaCha20-Poly1305 (AVX2 when there), AES-128-GCM (AES-NI when there), HKDF, random bytes of the operating system, comparison in constant time; no third-party code |
+| `he_crypt` | the few primitives of an encrypted connection: X25519, ECDSA P-256, ChaCha20-Poly1305 (AVX2 when there), AES-128-GCM (AES-NI, VAES when there), HKDF, random bytes of the operating system, comparison in constant time; no third-party code |
 | `he_tls` | TLS 1.3 without third-party code: the handshake as a state machine without I/O (also for QUIC), a server for browsers and a small client that knows its server by the hash of the certificate (no chain validation), self-signed certificates, PEM; a blocking stream whose halves work in two threads |
 | `he_csv` | CSV / TSV tables: RFC 4180 reading and writing |
 | `he_yml` | the YAML of the family's files, typed by `#[derive(Yml)]` |

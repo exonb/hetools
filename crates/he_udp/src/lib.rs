@@ -4,7 +4,7 @@ use std::io::Result;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const BUFFER: i32 = 4 << 20;
+const BUFFER: i32 = 8 << 20;
 
 #[cfg(windows)]
 fn set(s: &UdpSocket, level: i32, name: i32, value: i32) -> bool {
