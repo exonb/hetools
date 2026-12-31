@@ -1,5 +1,5 @@
 #![allow(clippy::needless_range_loop)]
-#[path = "../../he_crypt/src/testing/kept.rs"]
+#[path = "../../../algo/he_crypt/src/testing/kept.rs"]
 mod kept;
 mod drive;
 mod hostile;

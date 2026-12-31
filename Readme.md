@@ -9,7 +9,7 @@
 
 The base libraries of `hesjc` (no command line). Developed in collaboration with [Claude](https://claude.ai/).
 
-The crates lie in `crates/<group>/`; a group uses only the groups named with it. (`net` is still directly in `crates/`.)
+The crates lie in `crates/<group>/`; a group uses only the groups named with it.
 
 ### `base`
 

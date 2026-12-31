@@ -1,4 +1,4 @@
-#[path = "../../he_crypt/src/testing/kept.rs"]
+#[path = "../../../algo/he_crypt/src/testing/kept.rs"]
 mod kept;
 mod client;
 
