@@ -1,5 +1,5 @@
 //! What the standard library does not offer for a UDP socket: its buffers, that nothing is cut into fragments, and many datagrams in
-//! one call of the system (USO and URO of Windows, GSO and GRO of Linux) where there is that.
+//! one call of the system (USO of Windows, GSO and GRO of Linux) where there is that.
 use std::io::Result;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,7 +70,7 @@ impl Udp {
         if many && msg::send(&self.socket, d, size as u16, to) {
             return;
         }
-        let good = d.chunks(size.max(1)).fold(true, |good, d| self.socket.send_to(d, to).is_ok() && good);
+        let good = d.chunks(size.max(1)).filter(|d| self.socket.send_to(d, to).is_err()).count() == 0;
         if many && good {
             // what went one by one did not go at once: there is no such thing here
             self.many.store(false, Ordering::Relaxed);
@@ -94,8 +94,12 @@ impl Udp {
 /// Addresses and control data as the system lays them out.
 #[cfg(all(any(windows, target_os = "linux"), target_pointer_width = "64"))]
 mod raw {
-    use std::io::{Error, ErrorKind, Result};
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+    use std::net::SocketAddr;
+    #[cfg(target_os = "linux")]
+    use std::{
+        io::{Error, ErrorKind, Result},
+        net::{Ipv4Addr, Ipv6Addr, SocketAddrV6},
+    };
 
     const V4: u16 = 2;
     const V6: u16 = if cfg!(windows) { 23 } else { 10 };
@@ -123,6 +127,7 @@ mod raw {
         (Address(b), len)
     }
 
+    #[cfg(target_os = "linux")]
     pub fn from_address(Address(b): &Address) -> Result<SocketAddr> {
         let four = |i: usize| [b[i], b[i + 1], b[i + 2], b[i + 3]];
         let port = u16::from_be_bytes([b[2], b[3]]);
@@ -153,6 +158,7 @@ mod raw {
         }
 
         /// The size of the datagrams that were put together, if it is about that.
+        #[cfg(target_os = "linux")]
         pub fn size(&self, kind: i32) -> Option<usize> {
             let v = [self.value[0], self.value[1], self.value[2], self.value[3]];
             (self.len >= 20 && self.level == UDP && self.kind == kind).then(|| u32::from_ne_bytes(v) as usize).filter(|n| *n > 0)
@@ -163,19 +169,14 @@ mod raw {
 #[cfg(all(windows, target_pointer_width = "64"))]
 mod msg {
     use super::raw::*;
-    use super::set;
     use std::ffi::c_void;
-    use std::io::{Error, Result};
+    use std::io::Result;
     use std::net::{SocketAddr, UdpSocket};
     use std::os::windows::io::AsRawSocket;
     use std::ptr::null_mut;
 
     const SEND_SIZE: i32 = 2;
-    const RECEIVE_SIZE: i32 = 3;
     const WAITING: i32 = 0x4004_667f;
-    const EXTENSION: u32 = 0xc800_0006;
-    /// WSARecvMsg, which has to be asked for
-    const RECVMSG: [u8; 16] = [0xc8, 0xd7, 0x89, 0xf6, 0x1f, 0x6f, 0x6b, 0x43, 0x8a, 0x53, 0xe5, 0x4f, 0xe3, 0x51, 0xc3, 0x22];
 
     #[repr(C)]
     struct Buf {
@@ -193,14 +194,11 @@ mod msg {
         flags: u32,
     }
 
-    type Recv = unsafe extern "system" fn(usize, *mut Msg, *mut u32, *mut c_void, *mut c_void) -> i32;
-
     #[link(name = "ws2_32")]
     extern "system" {
         fn getsockopt(s: usize, level: i32, name: i32, value: *mut u32, len: *mut i32) -> i32;
         fn ioctlsocket(s: usize, code: i32, value: *mut u32) -> i32;
         fn WSASendMsg(s: usize, msg: *const Msg, flags: u32, sent: *mut u32, overlapped: *mut c_void, done: *mut c_void) -> i32;
-        fn WSAIoctl(s: usize, code: u32, i: *const c_void, i_len: u32, o: *mut c_void, o_len: u32, n: *mut u32, overlapped: *mut c_void, done: *mut c_void) -> i32;
     }
 
     pub fn can_send(s: &UdpSocket) -> bool {
@@ -224,29 +222,17 @@ mod msg {
         unsafe { ioctlsocket(s.as_raw_socket() as usize, WAITING, &mut n) == 0 && n > 0 }
     }
 
-    pub struct Receive(Recv);
+    /// Not used here: the system does put datagrams from a network card together (UDP_RECV_MAX_COALESCED_SIZE), but was seen not to tell
+    /// how large each was, and then all of them are lost.
+    pub enum Receive {}
 
-    pub fn receive(s: &UdpSocket) -> Option<Receive> {
-        let (mut f, mut n): (Option<Recv>, _) = (None, 0);
-        // SAFETY: the id is read, a function pointer is written, which is None as long as it is null
-        let r = unsafe { WSAIoctl(s.as_raw_socket() as usize, EXTENSION, RECVMSG.as_ptr().cast(), 16, (&raw mut f).cast(), size_of::<Recv>() as u32, &mut n, null_mut(), null_mut()) };
-        // (only once the sizes can be told)
-        f.filter(|_| r == 0 && set(s, UDP, RECEIVE_SIZE, 0xffff)).map(Receive)
+    pub fn receive(_: &UdpSocket) -> Option<Receive> {
+        None
     }
 
     impl Receive {
-        pub fn receive(&self, s: &UdpSocket, d: &mut [u8]) -> Result<(usize, usize, SocketAddr)> {
-            let (mut name, mut c, mut n) = (Address([0; 28]), Control { len: 0, level: 0, kind: 0, value: [0; 8] }, 0);
-            let mut b = Buf { len: d.len() as u32, at: d.as_mut_ptr().cast() };
-            let control = Buf { len: size_of::<Control>() as u32, at: (&raw mut c).cast() };
-            let mut m = Msg { name: &mut name, name_len: 28, bufs: &mut b, count: 1, control, flags: 0 };
-            // SAFETY: the function is that of this system; it writes into what the message points to, within the lengths given
-            if unsafe { (self.0)(s.as_raw_socket() as usize, &mut m, &mut n, null_mut(), null_mut()) } != 0 {
-                return Err(Error::last_os_error());
-            }
-            let n = n as usize;
-            let size = (m.control.len >= 20).then(|| c.size(RECEIVE_SIZE)).flatten().unwrap_or(n);
-            Ok((n, size, from_address(&name)?))
+        pub fn receive(&self, _: &UdpSocket, _: &mut [u8]) -> Result<(usize, usize, SocketAddr)> {
+            match *self {}
         }
     }
 }
