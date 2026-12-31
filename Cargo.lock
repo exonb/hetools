@@ -163,13 +163,6 @@ name = "he_gpu_macro"
 version = "0.1.0"
 
 [[package]]
-name = "he_gtf"
-version = "0.1.0"
-dependencies = [
- "he_par",
-]
-
-[[package]]
 name = "he_h2"
 version = "0.1.0"
 dependencies = [
@@ -219,10 +212,6 @@ dependencies = [
  "he_block",
  "he_rec",
 ]
-
-[[package]]
-name = "he_iv"
-version = "0.1.0"
 
 [[package]]
 name = "he_json"
@@ -308,19 +297,12 @@ version = "0.1.0"
 dependencies = [
  "he_block",
  "he_cli",
- "he_gtf",
  "he_hash",
- "he_iv",
  "he_par",
- "he_schema",
  "he_seq",
  "he_yml",
  "he_zip",
 ]
-
-[[package]]
-name = "he_schema"
-version = "0.1.0"
 
 [[package]]
 name = "he_seq"

@@ -9,4 +9,4 @@ description = "Memory shared by two programs of one computer: made by one, opene
 workspace = true
 
 [dependencies]
-he_crypt = { path = "../he_crypt" }
+he_crypt = { workspace = true }

@@ -10,5 +10,5 @@ workspace = true
 
 [dependencies]
 he_tls = { path = "../he_tls" }
-he_hash = { path = "../he_hash" }
-he_crypt = { path = "../he_crypt" }
+he_hash = { workspace = true }
+he_crypt = { workspace = true }

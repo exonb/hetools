@@ -9,4 +9,4 @@ description = "An SMB 2.1 server for one user of this computer, without third-pa
 workspace = true
 
 [dependencies]
-he_hash = { path = "../he_hash" }
+he_hash = { workspace = true }

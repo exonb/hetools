@@ -11,13 +11,11 @@ workspace = true
 [dependencies]
 he_block = { workspace = true }
 he_cli = { workspace = true }
-he_gtf = { workspace = true }
 he_hash = { workspace = true }
-he_iv = { workspace = true }
 he_par = { workspace = true }
 he_seq = { workspace = true }
 he_yml = { workspace = true }
 he_zip = { workspace = true }
 
 [build-dependencies]
-he_schema = { workspace = true }
+he_block = { workspace = true }

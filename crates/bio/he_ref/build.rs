@@ -1,3 +1,3 @@
 fn main() {
-    he_schema::build("schema");
+    he_block::schema::build("schema");
 }

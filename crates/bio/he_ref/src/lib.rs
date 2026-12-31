@@ -1,4 +1,4 @@
-//! Reference genome files, each one he_block (`he_schema` schemas in `schema/`): mapped as they are, no parsing on open.
+//! Reference genome files, each one he_block (`he_block::schema` schemas in `schema/`): mapped as they are, no parsing on open.
 //!
 //! - [`seq`]: the sequence of a FASTA (`X.fa[.gz]` -> `X.hseq`): 2-bit per chromosome, N and soft-mask runs, MD5 per chromosome.
 //! - [`anno`]: the annotation of a GTF (`X.gtf[.gz]` -> `X.hanno`), optionally with a second one (NCBI RefSeq) merged in:

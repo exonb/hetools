@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*"]
+members = ["crates/base/*", "crates/algo/*", "crates/bio/*", "crates/tools/*", "crates/he_*"]
 
 [workspace.package]
 edition = "2021"
@@ -15,31 +15,28 @@ anyhow = "1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # distributions and special functions only: without nalgebra / rand (wasm)
 statrs = { version = "0.18", default-features = false }
-he_hash = { path = "crates/he_hash" }
-he_crypt = { path = "crates/he_crypt" }
-he_cli = { path = "crates/he_cli" }
-he_par = { path = "crates/he_par" }
-he_csv = { path = "crates/he_csv" }
-he_yml = { path = "crates/he_yml" }
-he_math = { path = "crates/he_math" }
-he_stats = { path = "crates/he_stats" }
-he_nbglm = { path = "crates/he_nbglm" }
-he_h5 = { path = "crates/he_h5" }
-he_fdr = { path = "crates/he_fdr" }
-he_hvb = { path = "crates/he_hvb" }
-he_bin = { path = "crates/he_bin" }
-he_out = { path = "crates/he_out" }
-he_block = { path = "crates/he_block" }
-he_schema = { path = "crates/he_schema" }
-he_zip = { path = "crates/he_zip" }
-he_align = { path = "crates/he_align" }
-he_gpu = { path = "crates/he_gpu" }
-he_gpu_macro = { path = "crates/he_gpu_macro" }
-he_iv = { path = "crates/he_iv" }
-he_gtf = { path = "crates/he_gtf" }
-he_seq = { path = "crates/he_seq" }
-he_rec = { path = "crates/he_rec" }
-he_rec_derive = { path = "crates/he_rec_derive" }
+he_hash = { path = "crates/base/he_hash" }
+he_crypt = { path = "crates/algo/he_crypt" }
+he_cli = { path = "crates/base/he_cli" }
+he_par = { path = "crates/base/he_par" }
+he_csv = { path = "crates/base/he_csv" }
+he_yml = { path = "crates/base/he_yml" }
+he_math = { path = "crates/algo/he_math" }
+he_stats = { path = "crates/algo/he_stats" }
+he_nbglm = { path = "crates/algo/he_nbglm" }
+he_h5 = { path = "crates/base/he_h5" }
+he_fdr = { path = "crates/algo/he_fdr" }
+he_hvb = { path = "crates/base/he_hvb" }
+he_bin = { path = "crates/base/he_bin" }
+he_out = { path = "crates/base/he_out" }
+he_block = { path = "crates/base/he_block" }
+he_zip = { path = "crates/base/he_zip" }
+he_align = { path = "crates/algo/he_align" }
+he_gpu = { path = "crates/algo/he_gpu" }
+he_gpu_macro = { path = "crates/algo/he_gpu_macro" }
+he_seq = { path = "crates/bio/he_seq" }
+he_rec = { path = "crates/base/he_rec" }
+he_rec_derive = { path = "crates/base/he_rec_derive" }
 
 [profile.release]
 opt-level = 3

@@ -179,12 +179,12 @@ impl AnnoFile {
     /// Genes overlapping `[s, e)` on chromosome `c`, ascending.
     pub fn genes_overlapping(&self, c: usize, s: u32, e: u32, out: &mut Vec<usize>) {
         let g = &self.b.gene;
-        he_iv::overlapping(|i| g.start[i], |i| g.end[i], |i| g.maxend[i], self.genes_of(c), s, e, out);
+        he_seq::iv::overlapping(|i| g.start[i], |i| g.end[i], |i| g.maxend[i], self.genes_of(c), s, e, out);
     }
     /// A batch of intervals on chromosome `c`, sorted by start: `f(query, overlapping genes)`.
     pub fn genes_overlapping_batch(&self, c: usize, q: &[(u32, u32)], f: impl FnMut(usize, &[usize])) {
         let g = &self.b.gene;
-        he_iv::batch(|i| g.start[i], |i| g.end[i], |i| g.maxend[i], self.genes_of(c), q, f);
+        he_seq::iv::batch(|i| g.start[i], |i| g.end[i], |i| g.maxend[i], self.genes_of(c), q, f);
     }
 
     /// Hits of a name (gene id / symbol, transcript id / name, NCBI ids, CCDS, `GENEID:n`; any case, version ignored):

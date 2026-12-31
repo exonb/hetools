@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 pub fn kept(file: &str) -> Option<String> {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../hetools_check/vectors").join(file);
+    // beside the repository, however deep the crate lies in it
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().map(|d| d.join("hetools_check/vectors").join(file)).find(|p| p.is_file()).unwrap_or_default();
     let r = std::fs::read_to_string(&p).ok();
     if r.is_none() {
         eprintln!("skipped: there is no {file}");
