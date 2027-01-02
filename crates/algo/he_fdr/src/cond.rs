@@ -25,9 +25,15 @@
 //! The curve of all units (`Lfdr::at`) stays as it was: the marginal lfdr.
 use crate::{Rule, Unit};
 
-/// A unit's place between the knots of either fold; NaN: none (the marginal lfdr is read).
-pub type Pos = [f32; 2];
-pub const POS_NONE: Pos = [f32::NAN; 2];
+/// Where a unit reads its clfdr.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pos {
+    /// its place between the knots of either fold; NaN: none (the marginal lfdr is read)
+    pub at: [f32; 2],
+    /// the tier of its family, each with curves of its own (`Lfdr::tiers`); all 0: one family
+    pub tier: u8,
+}
+pub const POS_NONE: Pos = Pos { at: [f32::NAN; 2], tier: 0 };
 
 /// most knots of a family, the real units (p < `CUT_P`) a knot needs, and the least permutations
 pub const CLASSES: usize = 8;
@@ -164,18 +170,20 @@ pub fn stability(real: &[Unit], null: &[Vec<Unit>], kappa: &[f64], ids: usize, s
     })
 }
 
-/// Give every unit its place (`Unit::pos`) between the knots of its stability `x`, spread over the real units of `rule` and `counts`.
+/// Give every unit its place (`Unit::pos`) between the knots of its stability `x`, spread over the real units of its tier, of `rule` and `counts`.
 pub fn place_units(x: &Stable, real: &mut [Unit], null: &mut [Vec<Unit>], rule: Rule, counts: impl Fn(&Unit) -> bool) {
-    let knots: [Vec<f32>; 2] = std::array::from_fn(|f| {
-        let x = &x[f];
-        let mut near: Vec<f32> = real.iter().enumerate().filter(|(_, u)| rule.keep(u) && u.rank_value() < CUT_P && counts(u)).map(|(i, u)| x[key(i, u)]).filter(|v| !v.is_nan()).collect();
+    let spread = |t: u8, x: &[f32]| -> Vec<f32> {
+        let near = |u: &Unit| u.pos.tier == t && rule.keep(u) && u.rank_value() < CUT_P && counts(u);
+        let mut near: Vec<f32> = real.iter().enumerate().filter(|(_, u)| near(u)).map(|(i, u)| x[key(i, u)]).filter(|v| !v.is_nan()).collect();
         near.sort_unstable_by(f32::total_cmp);
         let g = (near.len() / PER_CLASS).clamp(1, CLASSES);
         let mut knots: Vec<f32> = (0..g).map(|c| sorted_quantile(&near, (c as f64 + 0.5) / g as f64)).filter(|v| !v.is_nan()).collect();
         knots.dedup();
         knots
-    });
-    let put = |v: &mut [Unit], f: usize| v.iter_mut().enumerate().for_each(|(i, u)| u.pos[f] = place(&knots[f], x[f][key(i, u)]));
+    };
+    let last = real.iter().map(|u| u.pos.tier).max().unwrap_or(0);
+    let knots: Vec<[Vec<f32>; 2]> = (0..=last).map(|t| std::array::from_fn(|f| spread(t, &x[f]))).collect();
+    let put = |v: &mut [Unit], f: usize| v.iter_mut().enumerate().for_each(|(i, u)| u.pos.at[f] = knots.get(u.pos.tier as usize).map_or(f32::NAN, |k| place(&k[f], x[f][key(i, u)])));
     (0..2).for_each(|f| put(real, f));
     // a null set is placed by the fold that does not hold it
     let mut sets: Vec<(usize, &mut Vec<Unit>)> = null.iter_mut().enumerate().collect();
@@ -208,16 +216,16 @@ pub(crate) fn knots(real: &[Unit], null: &[Vec<Unit>], w: &[f64], nb: usize, bin
     let all_w: f64 = w.iter().sum();
     let rho = reliability(real, |u| bin(u).is_some() && u.rank_value() < CUT_P);
     std::array::from_fn(|f| {
-        let top = real.iter().map(|u| u.pos[f]).filter(|p| !p.is_nan()).fold(f32::NAN, f32::max);
+        let top = real.iter().map(|u| u.pos.at[f]).filter(|p| !p.is_nan()).fold(f32::NAN, f32::max);
         if top.is_nan() {
             return Vec::new();
         }
         let g = top.ceil() as usize + 1;
         let hist = |v: &[Unit]| {
             let mut h = vec![vec![0f64; nb]; g];
-            for u in v.iter().filter(|u| !u.pos[f].is_nan()) {
+            for u in v.iter().filter(|u| !u.pos.at[f].is_nan()) {
                 let Some(b) = bin(u) else { continue };
-                let (lo, hi, t) = between(u.pos[f], g);
+                let (lo, hi, t) = between(u.pos.at[f], g);
                 h[lo][b] += 1.0 - t;
                 h[hi][b] += t;
             }
@@ -243,7 +251,7 @@ pub(crate) fn knots(real: &[Unit], null: &[Vec<Unit>], w: &[f64], nb: usize, bin
 /// How far the stability can be trusted: the rank correlation of the two folds' places over the real units `near` holds, in [0, 1].
 /// Few permutations give a noisy median, the folds then disagree and the knots' curves are drawn to the fold's curve of all units.
 fn reliability(real: &[Unit], near: impl Fn(&Unit) -> bool) -> f64 {
-    let (a, b): (Vec<f64>, Vec<f64>) = real.iter().filter(|u| !u.pos[0].is_nan() && !u.pos[1].is_nan() && near(u)).map(|u| (u.pos[0] as f64, u.pos[1] as f64)).unzip();
+    let (a, b): (Vec<f64>, Vec<f64>) = real.iter().filter(|u| u.pos.at.iter().all(|x| !x.is_nan()) && near(u)).map(|u| (u.pos.at[0] as f64, u.pos.at[1] as f64)).unzip();
     if a.len() < PER_CLASS {
         return 0.0;
     }
@@ -287,7 +295,7 @@ pub(crate) fn read_open(knots: &[Vec<Vec<f64>>; 2], b: usize, pos: Pos) -> Optio
 
 fn read_by(knots: &[Vec<Vec<f64>>; 2], b: usize, pos: Pos, f: impl Fn(f64) -> f64) -> Option<f64> {
     let (mut s, mut n) = (0.0, 0.0);
-    for (k, p) in knots.iter().zip(pos).filter(|(k, p)| !k.is_empty() && !p.is_nan()) {
+    for (k, p) in knots.iter().zip(pos.at).filter(|(k, p)| !k.is_empty() && !p.is_nan()) {
         let (lo, hi, t) = between(p, k.len());
         s += (1.0 - t) * f(k[lo][b]) + t * f(k[hi][b]);
         n += 1.0;
@@ -311,7 +319,7 @@ mod tests {
         let marginal = Lfdr::of(&real, &null, Rule::Own).unwrap();
         assert_eq!(marginal.of_unit(&real[0]), marginal.at(1e-4));
         stratify(&mut real, &mut null, Rule::Own, false, &[], Stability::default(), |_| true);
-        assert!(real[0].pos[0].is_nan());
+        assert!(real[0].pos.at[0].is_nan());
         stratify(&mut real, &mut null, Rule::Own, true, &[], Stability::default(), |_| true);
         let l = Lfdr::of(&real, &null, Rule::Own).unwrap();
         assert_eq!(l.at(1e-4), marginal.at(1e-4));
@@ -319,7 +327,7 @@ mod tests {
         // drawn to the family curve by the folds' agreement (rho), the order stays
         assert!(quiet < 0.6 * unstable, "{quiet} {unstable}");
         // a permuted unit is read on one fold only
-        assert!(null[0][0].pos[0].is_nan() && !null[0][0].pos[1].is_nan());
+        assert!(null[0][0].pos.at[0].is_nan() && !null[0][0].pos.at[1].is_nan());
     }
 
     #[test]

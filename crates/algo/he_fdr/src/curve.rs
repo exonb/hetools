@@ -301,6 +301,11 @@ impl Unit {
         self.id = id;
         self
     }
+    /// the tier of the family it is read in (`cond::Pos::tier`)
+    pub fn tier(mut self, tier: u8) -> Self {
+        self.pos.tier = tier;
+        self
+    }
     /// the type of the unit (`crate::kinds::id`)
     pub fn kind(mut self, kind: u16) -> Self {
         self.kind = kind;

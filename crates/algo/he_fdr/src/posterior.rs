@@ -27,6 +27,9 @@ pub struct Lfdr {
     pub top: u32,
     /// [clfdr] per fold and knot of the stability the lfdr of every bin before the limit at 1 (`crate::cond`); empty without placed units
     pub knots: [Vec<Vec<f64>>; 2],
+    /// [clfdr] a family in tiers (`Pos::tier`): the curves of each tier from its units alone, real and permuted, and `knots` empty; None: a
+    /// tier without real units. Empty: one family
+    pub tiers: Vec<Option<Lfdr>>,
 }
 
 /// `nlp_bin` with its last bin at `top`
@@ -132,8 +135,20 @@ impl Lfdr {
         for (h, &wv) in hist.iter().zip(w) {
             n.iter_mut().zip(h).for_each(|(a, &c)| *a += wv * c as f64);
         }
+        let all = Self::from_counts(r, n, top)?;
+        let last = real.iter().map(|u| u.pos.tier).max().unwrap_or(0);
+        if last > 0 {
+            let of = |v: &[Unit], t: u8| -> Vec<Unit> { v.iter().filter(|u| u.pos.tier == t).map(|u| u.tier(0)).collect() };
+            let tiers = (0..=last).map(|t| Self::of_weighted_to(&of(real, t), &he_par::map(null, |v| of(v, t)), w, rule, top)).collect();
+            return Some(Lfdr { tiers, ..all });
+        }
         let knots = cond::knots(real, null, w, nb, |u| (rule.keep(u) && score(u).is_finite()).then(|| nlp_bin(score(u)) as usize));
-        Some(Lfdr { knots, ..Self::from_counts(r, n, top)? })
+        Some(Lfdr { knots, ..all })
+    }
+
+    /// the curves of the tier of `pos`, and `pos` in them
+    fn tier(&self, pos: Pos) -> Option<(&Lfdr, Pos)> {
+        self.tiers.get(pos.tier as usize)?.as_ref().map(|l| (l, Pos { tier: 0, ..pos }))
     }
 
     /// `of` from score histograms: real units per bin (`crate::nlp_bin` of their p, `NLP_BINS` + 1 bins) and the null units expected
@@ -152,7 +167,7 @@ impl Lfdr {
         }
         let raw = steps(&r.iter().map(|&x| x as f64).collect::<Vec<_>>(), &n);
         let bins = raw.iter().map(|&x| if x > 1.0 { 1.0 } else { x }).collect();
-        Some(Lfdr { bins, raw, real: r, null: n, top, knots: Default::default() })
+        Some(Lfdr { bins, raw, real: r, null: n, top, knots: Default::default(), tiers: Vec::new() })
     }
 
     /// the local fdr of a unit of score `s` (raw p; the view's q without one); NaN when `s` is not finite
@@ -172,6 +187,9 @@ impl Lfdr {
         if !s.is_finite() {
             return f64::NAN;
         }
+        if let Some((l, pos)) = self.tier(pos) {
+            return l.cond(s, pos);
+        }
         cond::read(&self.knots, self.bin(s), pos).unwrap_or_else(|| self.at(s))
     }
 
@@ -179,6 +197,9 @@ impl Lfdr {
     pub fn open(&self, s: f64, pos: Pos) -> [f64; 2] {
         if !s.is_finite() {
             return [f64::NAN; 2];
+        }
+        if let Some((l, pos)) = self.tier(pos) {
+            return l.open(s, pos);
         }
         let at = |b: usize| cond::read_open(&self.knots, b, pos).unwrap_or_else(|| self.raw.get(b).copied().unwrap_or(f64::NAN));
         [at(self.bin(s)), at(0)]
