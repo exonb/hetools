@@ -131,7 +131,7 @@ impl Stream {
         Stream::new(tcp, Handshake::server(server, None), false)
     }
 
-    /// The client's side. The server is judged by [`Client::pins`] only.
+    /// The client's side. The server is judged by [`Client::pins`] and [`Client::roots`].
     pub fn connect(tcp: TcpStream, client: &Client) -> io::Result<Stream> {
         Stream::new(tcp, Handshake::client(client, None), true)
     }

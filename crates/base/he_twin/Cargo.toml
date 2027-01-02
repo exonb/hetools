@@ -1,0 +1,12 @@
+[package]
+name = "he_twin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "An append-only log of text records for data that must not be lost: kept twice, each line with its number and checksum, each copy mended from the other"
+
+[lints]
+workspace = true
+
+[dependencies]
+he_hash = { workspace = true }

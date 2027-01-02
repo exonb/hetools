@@ -1,14 +1,17 @@
-//! The client's side of the handshake. The certificate is compared with the hashes that are known, and not validated.
+//! The client's side of the handshake. The certificate is compared with the hashes that are known, or judged by those above it.
 use crate::cert::fingerprint;
-use crate::der;
+use crate::{chain, der};
 use crate::hello::*;
 use crate::schedule::{app_secrets, finished as mac, handshake_secrets};
 use crate::types::*;
 use crate::wire::{all, frame, put, Wire};
 use he_crypt::{p256_verify, random, same, Secret};
+use std::time::SystemTime;
 
 /// ECDSA, RSA-PSS, Ed25519, and for the certificates above the first RSA as it was
 const ANY_SIGNATURE: [u16; 10] = [ECDSA_P256_SHA256, 0x0804, 0x0805, 0x0806, 0x0503, 0x0603, 0x0807, 0x0401, 0x0501, 0x0601];
+/// what [`chain`] understands; the server itself has to sign with the first
+const ECDSA: [u16; 2] = [ECDSA_P256_SHA256, 0x0503];
 
 type Result<T> = std::result::Result<T, Alert>;
 
@@ -66,9 +69,12 @@ impl Start {
         }
         put_extension(o, ext::SUPPORTED_VERSIONS, |o| frame::<1>(o, |o| put(o, TLS13)));
         put_extension(o, ext::SUPPORTED_GROUPS, |o| frame::<2>(o, |o| put(o, X25519)));
-        put_extension(o, ext::SIGNATURE_ALGORITHMS, |o| {
-            frame::<2>(o, |o| if self.client.any { ANY_SIGNATURE.iter().for_each(|s| put(o, *s)) } else { put(o, ECDSA_P256_SHA256) })
-        });
+        let known: &[u16] = match (self.client.any, self.client.roots.is_empty()) {
+            (true, _) => &ANY_SIGNATURE,
+            (_, false) => &ECDSA,
+            _ => &ECDSA[..1],
+        };
+        put_extension(o, ext::SIGNATURE_ALGORITHMS, |o| frame::<2>(o, |o| known.iter().for_each(|s| put(o, *s))));
         put_extension(o, ext::KEY_SHARE, |o| {
             frame::<2>(o, |o| {
                 if self.shares {
@@ -206,10 +212,14 @@ pub(crate) fn certificate(c: &mut Core, a: Agreed, m: &[u8]) -> Result<State> {
         c.hash.update(m);
         return Ok(State::CertificateVerify(a, [0; 65]));
     }
-    if !a.client.pins.contains(&fingerprint(first)) {
-        return Err(Alert::CERTIFICATE_UNKNOWN);
-    }
-    let key = der::certificate_key(first).ok_or(Alert::UNSUPPORTED_CERTIFICATE)?;
+    let key = match &a.client.server_name {
+        _ if a.client.pins.contains(&fingerprint(first)) => der::certificate_key(first).ok_or(Alert::UNSUPPORTED_CERTIFICATE)?,
+        Some(host) if !a.client.roots.is_empty() => {
+            let chain: Vec<_> = list.iter().map(|e| e.0).collect();
+            chain::judge(&chain, &a.client.roots, host, SystemTime::now())?
+        }
+        _ => return Err(Alert::CERTIFICATE_UNKNOWN),
+    };
     c.hash.update(m);
     Ok(State::CertificateVerify(a, key))
 }

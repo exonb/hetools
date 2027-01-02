@@ -157,7 +157,7 @@ struct Teller {
 
 fn connect(server: &Server, lim: Config) -> (Socket<Plain>, he_quic::Session) {
     let udp = Socket::new(UdpSocket::bind("127.0.0.1:0").unwrap(), lim, None, None, Plain::default).unwrap();
-    let c = he_tls::Client { pins: vec![tls().identity.fingerprint()], any: false, server_name: Some("localhost".into()), alpn: vec![ALPN.to_vec()] };
+    let c = he_tls::Client { pins: vec![tls().identity.fingerprint()], any: false, roots: vec![], server_name: Some("localhost".into()), alpn: vec![ALPN.to_vec()] };
     let s = he_quic::Session(udp.connect(&c, server.local_addr().unwrap(), Vec::new()));
     s.connected().unwrap();
     (udp, s)

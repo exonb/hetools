@@ -115,6 +115,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "he_diff"
+version = "0.1.0"
+
+[[package]]
 name = "he_fdr"
 version = "0.1.0"
 dependencies = [
@@ -357,6 +361,13 @@ name = "he_tls"
 version = "0.1.0"
 dependencies = [
  "he_crypt",
+ "he_hash",
+]
+
+[[package]]
+name = "he_twin"
+version = "0.1.0"
+dependencies = [
  "he_hash",
 ]
 

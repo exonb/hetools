@@ -3,6 +3,8 @@
 //! No random seed: iteration order is the same on every build and platform. Not for untrusted keys (no DoS resistance).
 //! [`Fp`]: a stable fingerprint (FNV-1a over tagged parts: names, numbers, file identities) for caches.
 //! [`Md5`]: the MD5 of a stream, for file identities that `md5sum` can check.
+//! [`sha256()`], [`sha384()`], [`blake3()`]: of whole messages; the first also of a stream.
+//! [`bcrypt`]: passwords that other programs kept with it.
 //! [`ShardInterner`] (feature `par`): dense ids for keys interned in parallel batches.
 pub mod fp;
 pub use fp::Fp;
@@ -10,11 +12,16 @@ pub mod crc32c;
 pub use crc32c::crc32c;
 pub mod base64;
 pub use base64::{b64, unb64};
+pub mod bcrypt;
+pub mod blake3;
+pub use blake3::blake3;
 pub mod md5;
 pub mod pool;
 pub use md5::{md5_hex, Md5};
 pub mod sha256;
 pub use sha256::{hmac_sha256, pbkdf2_sha256, sha256, Sha256};
+pub mod sha384;
+pub use sha384::sha384;
 pub use pool::{Interner, StrCol};
 #[cfg(feature = "par")]
 pub mod shard;

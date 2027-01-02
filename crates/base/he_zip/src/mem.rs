@@ -1,9 +1,9 @@
 //! Whole buffers in memory. Above `PART` bytes the work is split into parts of a fixed size, done in parallel: gzip as members,
 //! zlib / raw deflate as one stream whose parts end with a sync flush. The bytes do not depend on the threads.
-use crate::backend::{adler32, decode, deflate_part, Kind};
+use crate::backend::{adler32, bad, decode, deflate_part, Kind, Stream};
 use crate::member::{self, level, Sized, PART};
 use crate::Level;
-use std::io;
+use std::io::{self, Read};
 
 pub fn gzip(raw: &[u8]) -> Vec<u8> {
     gzip_with(raw, Level::Default)
@@ -99,6 +99,12 @@ pub fn deflate_with(raw: &[u8], l: Level) -> Vec<u8> {
 }
 pub fn inflate(z: &[u8]) -> io::Result<Vec<u8>> {
     Ok(inflate_at(z)?.0)
+}
+/// The same from a source that is not trusted: an error instead of more than `max` bytes.
+pub fn inflate_max(z: &[u8], max: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    Stream::new(Kind::Raw, z).take(max as u64 + 1).read_to_end(&mut out)?;
+    if out.len() > max { Err(bad(format!("more than {max} bytes"))) } else { Ok(out) }
 }
 /// The raw deflate stream at the start of `z`, inflated, and the bytes of `z` that it takes.
 pub fn inflate_at(z: &[u8]) -> io::Result<(Vec<u8>, usize)> {

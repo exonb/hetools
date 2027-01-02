@@ -1,0 +1,9 @@
+[package]
+name = "he_diff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Texts by lines: what changed between two (Myers), and a three-way merge that says when it can not be done (std only, wasm too)"
+
+[lints]
+workspace = true

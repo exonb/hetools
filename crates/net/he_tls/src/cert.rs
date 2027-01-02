@@ -18,7 +18,7 @@ fn bad(what: impl Into<String>) -> Error {
 }
 
 /// UTCTime until 2049, GeneralizedTime from then on.
-fn time(t: SystemTime) -> Option<Vec<u8>> {
+pub(crate) fn time(t: SystemTime) -> Option<Vec<u8>> {
     let s = t.duration_since(UNIX_EPOCH).ok()?.as_secs();
     // days since 0000-03-01, in eras of 400 years: a year that begins with March has its leap day at the end
     let days = s / 86400 + 719468;
@@ -70,6 +70,11 @@ fn blocks(text: &str) -> Result<Vec<(&str, Vec<u8>)>> {
         rest = r;
     }
     Ok(o)
+}
+
+/// The certificates of a PEM text in DER, as [`crate::Client::roots`] wants them.
+pub fn certificates(text: &str) -> Result<Vec<Vec<u8>>> {
+    Ok(blocks(text)?.into_iter().filter(|b| b.0 == "CERTIFICATE").map(|b| b.1).collect())
 }
 
 fn pem(label: &str, der: &[u8]) -> String {
@@ -141,7 +146,7 @@ impl Identity {
     /// The certificates of one text, the server's own first, and the key of another (which may be the same one): PKCS#8 or SEC1, P-256,
     /// not encrypted. The key has to be that of the first certificate; the chain is not looked at.
     pub fn from_pem(certificates: &str, key: &str) -> Result<Identity> {
-        let chain: Vec<_> = blocks(certificates)?.into_iter().filter(|b| b.0 == "CERTIFICATE").map(|b| b.1).collect();
+        let chain = self::certificates(certificates)?;
         let first = chain.first().ok_or_else(|| bad("no certificate in the text"))?;
         let public = certificate_key(first).ok_or_else(|| bad("the first certificate has no P-256 key"))?;
         let keys = blocks(key)?;

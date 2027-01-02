@@ -17,6 +17,8 @@
 //!   `decompress_to` (into a buffer used again) for buffers in memory: [`lz4`], [`zstd`], [`xz`], [`bzip2`],
 //!   [`lzma`] (with the bare LZMA and LZMA2 streams for containers).
 //!
+//! - [`mod@zip`]: zip files, written stored, read stored or deflated.
+//!
 //! Gzip output is standard (any gunzip reads it): members of 4 MiB raw bytes, compressed in parallel, each stating its size in its
 //! header (FEXTRA subfield `HZ`), so he_zip reads its own files in parallel too. Large buffers are split the same way. The bytes
 //! never depend on the number of threads. All parallel work runs on the process's pool (`he_par`; inline on wasm).
@@ -44,10 +46,11 @@ mod tree;
 mod write;
 mod xxh;
 pub mod xz;
+pub mod zip;
 pub mod zstd;
 
 pub use chunks::{chunks, chunks_to, chunks_with, Chunk, Chunks};
-pub use mem::{bgzf, bgzf_block, crc32, deflate, deflate_with, gunzip, gzip, gzip_with, inflate, inflate_at, unzlib, zlib, zlib_with, BGZF_BLOCK, BGZF_END};
+pub use mem::{bgzf, bgzf_block, crc32, deflate, deflate_with, gunzip, gzip, gzip_with, inflate, inflate_at, inflate_max, unzlib, zlib, zlib_with, BGZF_BLOCK, BGZF_END};
 pub use read::{open, reader, whole, Reader, Whole};
 pub use write::{create, create_with, writer, writer_with, Writer};
 

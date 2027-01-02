@@ -10,12 +10,14 @@
 //! HelloRetryRequest, KeyUpdate, the middlebox compatibility mode. What there is not: earlier versions, client certificates, tickets
 //! and resumption, 0-RTT (what a client sends early is skipped).
 //!
-//! **The client does not validate certificates.** It accepts a server if and only if the SHA-256 of its certificate is one of
-//! [`Client::pins`] and the server proves to own the key. No chain, no name and no date is looked at: it is for servers whose
-//! certificate is known beforehand, and not for the web.
+//! A client accepts a server that proves to own the key of its certificate, and knows the certificate in one of two ways: its SHA-256
+//! is one of [`Client::pins`], and nothing else in it is looked at; or one of the authorities in [`Client::roots`] vouches for it, its
+//! name and the date fit, as with a server of the web. That is for servers known beforehand: ECDSA alone is understood (P-256, and
+//! P-384 above the server), and nobody is asked whether a certificate was revoked.
 //!
 //! Keys are not wiped from memory after use.
 mod cert;
+mod chain;
 mod client;
 mod der;
 mod hello;
@@ -29,7 +31,7 @@ mod tests;
 pub mod types;
 mod wire;
 
-pub use cert::fingerprint;
+pub use cert::{certificates, fingerprint};
 pub use he_crypt::SigningKey;
 pub use record::{Got, Receiver, Sender};
 pub use schedule::{expand_label, Aead};

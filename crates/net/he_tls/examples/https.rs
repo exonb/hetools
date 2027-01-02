@@ -44,7 +44,7 @@ fn get(address: &str, hash: &str, path: &str) -> io::Result<()> {
     let pin: Option<Vec<u8>> = (0..hash.len() / 2).map(|i| u8::from_str_radix(hash.get(2 * i..2 * i + 2)?, 16).ok()).collect();
     let pin = pin.and_then(|p| p.try_into().ok()).ok_or_else(|| Error::other("the hash has 64 hexadecimal digits"))?;
     let host = address.split(':').next().unwrap_or_default();
-    let client = Client { pins: vec![pin], any: false, server_name: Some(host.into()), alpn: vec![b"http/1.1".to_vec()] };
+    let client = Client { pins: vec![pin], any: false, roots: vec![], server_name: Some(host.into()), alpn: vec![b"http/1.1".to_vec()] };
     let mut s = Stream::connect(TcpStream::connect(address)?, &client)?;
     eprintln!("{:?}", s.info());
     write!(s, "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")?;

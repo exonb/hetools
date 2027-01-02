@@ -21,13 +21,15 @@ general: threads, maps, compression, text and binary files, settings. Depends on
 | `he_flow` | A run as a graph of steps on the he_par pool: each step runs once its inputs are made, in its lane and after its share of a budget is free; a product is let go with its last reader |
 | `he_hash` | fast fixed hash maps and sets (no random seed: the same order on every build and platform, wasm included) |
 | `he_block` | Column blocks: one memory region (heap, memory-mapped file or shared memory) holding named, typed, 64-byte aligned columns behind a 16384-byte header |
-| `he_zip` | Compression for every project: gzip / zlib / raw deflate in memory, gzip files and streams (auto-detected on reading), BGZF; LZ4, Zstandard, xz / LZMA and bzip2, both ways, all without a third-party crate; the backend and the parallel work stay inside |
+| `he_zip` | Compression for every project: gzip / zlib / raw deflate in memory, gzip files and streams (auto-detected on reading), BGZF; LZ4, Zstandard, xz / LZMA and bzip2, both ways; zip files; all without a third-party crate; the backend and the parallel work stay inside |
 | `he_bin` | An append-only binary cache file of named sections (fingerprint, schema version, parts read in parallel), filled by explicit column codecs: fixed-width numeric columns and packed string columns, no generic serialisation, no compression |
 | `he_hvb` | HVB3 bundles (`.hvb`, FORMAT.md): typed columnar tables as raw little-endian 8-aligned blobs viewed in place from a memory map (own FFI), dict / csr / utf8 / q16 / nlog10p columns, bins, texts, sections and report blocks, binary manifest at the tail; streaming writer, raw section copy; std only |
 | `he_h5` | A small pure-Rust HDF5 reader and writer for the files of single-cell / spatial tools: the 10x feature-barcode matrix (.h5, read and write), AnnData counts (.h5ad, read), 1-D datasets of integers, floats and strings, contiguous or chunked with gzip / shuffle / fletcher32 |
 | `he_csv` | CSV / TSV tables: RFC 4180 reading and writing |
 | `he_rec` | One type, one row: table rows (CSV / TSV), cells and binary records by #[derive(Rec)], no serde; the cell formats (Num, Fix, Sci, Nums, List, Na, B01, PyBool, Ints) |
 | `he_rec_derive` | #[derive(Rec)] for he_rec: named-field structs (table rows, binary records) and unit enums (cells by name); plain TokenStream parsing, no syn / quote |
+| `he_diff` | Texts by lines: what changed between two (Myers), and a three-way merge that says when it can not be done (std only, wasm too) |
+| `he_twin` | An append-only log of text records for data that must not be lost: kept twice, each line with its number and checksum, each copy mended from the other |
 | `he_json` | JSON: a value tree, `json!`, records typed by `#[derive(Json)]` |
 | `he_yml` | the YAML of the family's files, typed by `#[derive(Yml)]` |
 | `he_template` | Key tables of a shared project file: every program lists its keys (default, doc, adv) once; the template is written from them and each program reads its own section, skipping the keys of the others |
@@ -48,7 +50,7 @@ algorithms: statistics, models, GPU kernels, pairwise alignment, cryptography. D
 | `he_align` | Pairwise nucleotide alignment: Gotoh affine gaps (local, banded global), Karlin-Altschul statistics, dust, CIGAR (pure: wasm too) |
 | `he_gpu` | Kernels written once (#[he_gpu::kernel], a Rust subset) run on a GPU through Vulkan compute loaded at run time (no crate, no SDK, no shader compiler) or on the he_par pool; batched Smith-Waterman |
 | `he_gpu_macro` | #[he_gpu::kernel]: a Rust-subset function compiled to SPIR-V (GPU) and to a plain Rust function (CPU) from one parse; plain TokenStream parsing, no syn / quote |
-| `he_crypt` | the few primitives of an encrypted connection: X25519, ECDSA P-256, ChaCha20-Poly1305 (AVX2 when there), AES-128-GCM (AES-NI, VAES when there), HKDF, random bytes of the operating system, comparison in constant time; no third-party code |
+| `he_crypt` | the few primitives of an encrypted connection: X25519, ECDSA P-256 (P-384 to verify), ChaCha20-Poly1305 (AVX2 when there), AES-128-GCM (AES-NI, VAES when there), HKDF, random bytes of the operating system, comparison in constant time; no third-party code |
 
 ### `bio`
 
@@ -71,7 +73,7 @@ network and system services. Depends on `base`, `algo`.
 
 | crate | what |
 |---|---|
-| `he_tls` | TLS 1.3 without third-party code: the handshake as a state machine without I/O (also for QUIC), a server for browsers and a small client that knows its server by the hash of the certificate (no chain validation), self-signed certificates, PEM; a blocking stream whose halves work in two threads |
+| `he_tls` | TLS 1.3 without third-party code: the handshake as a state machine without I/O (also for QUIC), a server for browsers and a small client that knows its server by the hash of the certificate, or by the authorities above it (ECDSA), self-signed certificates, PEM; a blocking stream whose halves work in two threads |
 | `he_http` | a small HTTP/1.1 server for programs that show or query their own data: GET (byte ranges), POST, WebSocket, no dependencies, no TLS or authentication |
 | `he_h2` | HTTP/2 at both ends (RFC 9113, HPACK, priorities; at the server also WebSocket over a stream): one state machine without I/O with bounds against abuse, a small blocking server with a thread per request, and a client whose request and answer may stream at the same time; no third-party crate |
 | `he_udp` | a UDP socket that sends many datagrams in one call of the system (USO on Windows, GSO on Linux) and receives them so (GRO on Linux), one by one elsewhere, without fragments; no third-party code |

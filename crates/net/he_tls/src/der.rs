@@ -12,6 +12,10 @@ pub const EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 pub const P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 /// 1.2.840.10045.4.3.2
 pub const ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+/// 1.3.132.0.34
+pub const P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+/// 1.2.840.10045.4.3.3
+pub const ECDSA_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
 
 /// Reads one item after the other.
 pub struct Der<'a>(pub &'a [u8]);
@@ -78,16 +82,21 @@ pub fn signature(rs: &[u8; 64]) -> Vec<u8> {
 
 /// (r, s) out of DER; `None` if one of them is negative or has more than 256 bits.
 pub fn read_signature(der: &[u8]) -> Option<[u8; 64]> {
+    halves::<32>(der)?.as_flattened().try_into().ok()
+}
+
+/// The same for numbers of N bytes.
+pub fn halves<const N: usize>(der: &[u8]) -> Option<[[u8; N]; 2]> {
     let mut d = Der::only(der)?;
-    let mut o = [0; 64];
-    for half in o.as_chunks_mut::<32>().0 {
+    let mut o = [[0; N]; 2];
+    for half in &mut o {
         let n = match d.expect(INTEGER)? {
             [0, rest @ ..] if rest.first().is_some_and(|b| *b >= 0x80) => rest,
             [0] => &[],
             n if n.first().is_some_and(|b| (1..0x80).contains(b)) => n,
             _ => return None,
         };
-        half[32usize.checked_sub(n.len())?..].copy_from_slice(n);
+        half[N.checked_sub(n.len())?..].copy_from_slice(n);
     }
     d.0.is_empty().then_some(o)
 }
